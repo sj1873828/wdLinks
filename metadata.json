@@ -1,0 +1,8 @@
+{
+  "name": "wdLinks",
+  "description": "Gestor y sincronizador WebDAV de marcadores y enlaces con soporte Floccus, proxy, modo offline y captura rápida.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
