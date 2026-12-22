@@ -93,6 +93,7 @@ dependencies {
   implementation(libs.androidx.room.runtime)
   implementation(libs.coil.compose)
   implementation(libs.androidx.biometric)
+  implementation("androidx.fragment:fragment-ktx:1.8.9")
   // Uncomment to use Firestore:
   // implementation(libs.firebase.firestore)
 
