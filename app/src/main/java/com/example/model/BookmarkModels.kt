@@ -14,7 +14,10 @@ data class BookmarkItem(
     var articleImage: String = "",
     val isFolder: Boolean = false,
     var parentId: String? = null,
-    val children: MutableList<BookmarkItem> = mutableListOf()
+    val children: MutableList<BookmarkItem> = mutableListOf(),
+    var description: String = "",
+    var lastModified: Long = 0L,
+    var signature: String = ""
 ) {
     fun deepCopy(): BookmarkItem {
         val copy = BookmarkItem(
@@ -27,7 +30,10 @@ data class BookmarkItem(
             iconUri = iconUri,
             articleImage = articleImage,
             isFolder = isFolder,
-            parentId = parentId
+            parentId = parentId,
+            description = description,
+            lastModified = lastModified,
+            signature = signature
         )
         children.forEach { copy.children.add(it.deepCopy()) }
         return copy
@@ -54,8 +60,18 @@ data class ClicksData(
     val pinned: MutableSet<String> = mutableSetOf(),
     val ratings: MutableMap<String, Int> = mutableMapOf(),
     val dates: MutableMap<String, Long> = mutableMapOf(),
-    val clickLog: MutableMap<String, MutableList<Long>> = mutableMapOf()
-)
+    val clickLog: MutableMap<String, MutableList<Long>> = mutableMapOf(),
+    val favorites: MutableSet<String> = mutableSetOf()
+) {
+    fun deepCopy(): ClicksData = ClicksData(
+        clicks = clicks.toMutableMap(),
+        pinned = pinned.toMutableSet(),
+        ratings = ratings.toMutableMap(),
+        dates = dates.toMutableMap(),
+        clickLog = clickLog.mapValues { it.value.toMutableList() }.toMutableMap(),
+        favorites = favorites.toMutableSet()
+    )
+}
 
 data class WebDavConfig(
     val baseUrl: String = "http://192.168.1.116/dav/floccus/",
@@ -69,6 +85,7 @@ data class WebDavConfig(
     val openWithNewPipe: Boolean = false,
     val clipboardMonitorEnabled: Boolean = false,
     val sortMode: String = "file",
+    val sortDirection: Int = 1, // 1 = normal, -1 = inverted
     val viewMode: String = "list", // "list", "articles", "moodboard"
     val openInPrivateMode: Boolean = false,
     val pinnedFiles: List<String> = listOf("bookmarks.html"),
@@ -89,7 +106,12 @@ data class SyncStatus(
     val message: String = "",
     val lastSyncTime: Long = 0L,
     val localHasChanges: Boolean = false,
-    val remoteHasChanges: Boolean = false
+    val remoteHasChanges: Boolean = false,
+    val processedItems: Int = 0,
+    val totalItems: Int = 0,
+    val skippedItems: Int = 0,
+    val updatedItems: Int = 0,
+    val phase: String = ""
 )
 
 data class DomainGroup(
@@ -106,3 +128,110 @@ data class FolderSuggestion(
     val items: List<BookmarkItem>,
     val score: Double
 )
+
+@Immutable
+data class ReadLaterItem(
+    val url: String,
+    val title: String,
+    val addedIso: String,
+    val addedMs: Long
+)
+
+@Immutable
+data class BrokenLinkEntry(
+    val item: BookmarkItem,
+    val reason: String,
+    val statusCode: Int = 0
+)
+
+@Immutable
+data class BrokenLinksCheckState(
+    val isRunning: Boolean = false,
+    val isFinished: Boolean = false,
+    val wasCancelled: Boolean = false,
+    val checkedCount: Int = 0,
+    val totalCount: Int = 0,
+    val brokenItems: List<BrokenLinkEntry> = emptyList()
+)
+
+@Immutable
+data class ReviewBookmarkEntry(
+    val item: BookmarkItem,
+    val folderPath: String,
+    val detail: String
+)
+
+@Immutable
+data class ReviewEmptyFolderEntry(
+    val folder: BookmarkItem,
+    val fullPath: String
+)
+
+@Immutable
+data class ReviewCollectionData(
+    val duplicateGroups: List<List<ReviewBookmarkEntry>> = emptyList(),
+    val duplicateTotalCount: Int = 0,
+    val unusedBookmarks: List<ReviewBookmarkEntry> = emptyList(),
+    val emptyFolders: List<ReviewEmptyFolderEntry> = emptyList(),
+    val staleFavorites: List<ReviewBookmarkEntry> = emptyList(),
+    val staleReadLater: List<ReadLaterItem> = emptyList()
+)
+
+@Immutable
+data class SearchSuggestion(
+    val section: String,
+    val label: String,
+    val detail: String = "",
+    val insertText: String,
+    val isRecent: Boolean = false
+)
+
+@Immutable
+data class UndoBarState(
+    val label: String,
+    val pendingCount: Int
+)
+
+@Immutable
+data class GroupSuggestion(
+    val label: String,
+    val value: String,
+    val kind: String, // "query", "folder", "group", "word"
+    val folderId: String? = null,
+    val folderTitle: String? = null
+)
+
+@Immutable
+data class GroupLinkCandidate(
+    val item: BookmarkItem,
+    val decodedTitle: String,
+    val folderPath: String,
+    val groupName: String?
+)
+
+@Immutable
+data class SuggestCandidate(
+    val item: BookmarkItem,
+    val decodedTitle: String,
+    val folderPath: String,
+    val groupName: String?,
+    val reason: String,
+    val score: Double,
+    val preChecked: Boolean
+)
+
+@Immutable
+data class TreeFolderNode(
+    val folder: BookmarkItem,
+    val decodedTitle: String,
+    val linksCount: Int,
+    val depth: Int
+)
+
+@Immutable
+data class GroupSummary(
+    val name: String,
+    val count: Int,
+    val itemIds: List<String>
+)
+

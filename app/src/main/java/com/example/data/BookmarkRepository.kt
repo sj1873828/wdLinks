@@ -3,11 +3,13 @@ package com.example.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.crypto.FloccusCrypto
+import com.example.data.db.WdLinksDatabase
 import com.example.model.BookmarkGroup
 import com.example.model.BookmarkItem
 import com.example.model.ClicksData
 import com.example.model.DomainGroup
 import com.example.model.FolderSuggestion
+import com.example.model.ReadLaterItem
 import com.example.model.RecentFolder
 import com.example.model.SyncStateStatus
 import com.example.model.SyncStatus
@@ -18,11 +20,16 @@ import com.example.parser.NetscapeBookmarkParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -32,13 +39,16 @@ import org.json.JSONObject
 import java.io.File
 import java.net.URI
 import java.text.Normalizer
-import java.util.UUID
 
 class BookmarkRepository private constructor(private val context: Context) {
 
     companion object {
         @Volatile
         private var INSTANCE: BookmarkRepository? = null
+        private const val READ_LATER_FILE = "leer-despues.json"
+        private const val PREFS_SYNC_FILE = "wdlinks_preferencias.json"
+        private const val PREFS_UPDATED_KEY = "wdlinks_prefs_updated"
+        private const val RECENT_SEARCHES_KEY = "floccus_recent_searches"
 
         fun getInstance(context: Context): BookmarkRepository {
             return INSTANCE ?: synchronized(this) {
@@ -50,14 +60,23 @@ class BookmarkRepository private constructor(private val context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("wdlinks_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(Dispatchers.IO + Job())
 
+    private val db = WdLinksDatabase.getInstance(context)
+    private val indexManager = SqliteIndexManager(db.wdLinksDao())
+
     private val _config = MutableStateFlow(loadConfigFromPrefs())
     val config: StateFlow<WebDavConfig> = _config.asStateFlow()
 
     private val webDavClient = WebDavClient { _config.value }
-    val metadataFetcher = MetadataFetcher { _config.value }
+    val metadataFetcher = MetadataFetcher(
+        configProvider = { _config.value },
+        onMetadataFetched = { url, meta -> indexManager.saveUrlMetadata(url, meta) }
+    )
 
     private val _tree = MutableStateFlow<List<BookmarkItem>>(emptyList())
     val tree: StateFlow<List<BookmarkItem>> = _tree.asStateFlow()
+
+    val readLaterItems: StateFlow<List<ReadLaterItem>> = indexManager.observeReadLater()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private val _clicksData = MutableStateFlow(ClicksData())
     val clicksData: StateFlow<ClicksData> = _clicksData.asStateFlow()
@@ -78,6 +97,9 @@ class BookmarkRepository private constructor(private val context: Context) {
     val isBiometricPromptReady: StateFlow<Boolean> = _isBiometricPromptReady.asStateFlow()
 
     private var autoUploadJob: Job? = null
+    private var prefsSyncJob: Job? = null
+    @Volatile
+    private var prefsUpdatedAt: Long = prefs.getLong(PREFS_UPDATED_KEY, 0L)
     private val treeMutex = Mutex()
     @Volatile
     private var localCacheInitialized = false
@@ -100,10 +122,11 @@ class BookmarkRepository private constructor(private val context: Context) {
     init {
         lastProcessedClipboardText = prefs.getString("last_clipboard_processed", null)
         scope.launch {
-            ensureLocalCacheLoaded()
-            loadRecentFoldersCache()
             loadClicksCache()
-            // Try fetching remote
+            loadRecentFoldersCache()
+            indexManager.preloadMetadataInto(metadataFetcher)
+            ensureLocalCacheLoaded()
+            // Try incremental remote sync
             refreshFromRemote(false)
         }
     }
@@ -184,6 +207,7 @@ class BookmarkRepository private constructor(private val context: Context) {
             openWithNewPipe = prefs.getBoolean("open_newpipe", false),
             clipboardMonitorEnabled = prefs.getBoolean("clipboard_monitor", false),
             sortMode = prefs.getString("sort_mode", "file") ?: "file",
+            sortDirection = prefs.getInt("sort_direction", 1).let { if (it == -1) -1 else 1 },
             viewMode = prefs.getString("view_mode", "list") ?: "list",
             openInPrivateMode = prefs.getBoolean("open_in_private_mode", false),
             pinnedFiles = pinned,
@@ -196,7 +220,8 @@ class BookmarkRepository private constructor(private val context: Context) {
         )
     }
 
-    fun updateConfig(newConfig: WebDavConfig) {
+    fun updateConfig(newConfig: WebDavConfig, syncRemote: Boolean = true) {
+        val oldConfig = _config.value
         _config.value = newConfig
         prefs.edit()
             .putString("webdav_url", newConfig.baseUrl)
@@ -210,6 +235,7 @@ class BookmarkRepository private constructor(private val context: Context) {
             .putBoolean("open_newpipe", newConfig.openWithNewPipe)
             .putBoolean("clipboard_monitor", newConfig.clipboardMonitorEnabled)
             .putString("sort_mode", newConfig.sortMode)
+            .putInt("sort_direction", if (newConfig.sortDirection == -1) -1 else 1)
             .putString("view_mode", newConfig.viewMode)
             .putBoolean("open_in_private_mode", newConfig.openInPrivateMode)
             .putStringSet("pinned_files_set", newConfig.pinnedFiles.toSet())
@@ -224,6 +250,16 @@ class BookmarkRepository private constructor(private val context: Context) {
             prefs.edit().putBoolean("dark_mode", newConfig.isDarkMode).apply()
         } else {
             prefs.edit().remove("dark_mode").apply()
+        }
+
+        val syncedFieldChanged =
+            newConfig.isDarkMode != oldConfig.isDarkMode ||
+                newConfig.viewMode != oldConfig.viewMode ||
+                newConfig.openWithNewPipe != oldConfig.openWithNewPipe ||
+                newConfig.sortMode != oldConfig.sortMode ||
+                newConfig.sortDirection != oldConfig.sortDirection
+        if (syncRemote && syncedFieldChanged) {
+            schedulePrefsSyncSave()
         }
     }
 
@@ -295,17 +331,92 @@ class BookmarkRepository private constructor(private val context: Context) {
         } catch (_: Exception) {}
     }
 
-    suspend fun refreshFromRemote(forcePromptPassword: Boolean = false, providedPass: String? = null, providedSalt: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
-        _syncStatus.value = SyncStatus(status = SyncStateStatus.SYNCING, message = "Sincronizando...")
-
-        // Fetch clicks and recent folders
-        fetchClicksAndRecentFoldersRemote()
-
+    suspend fun refreshFromRemote(
+        forcePromptPassword: Boolean = false,
+        providedPass: String? = null,
+        providedSalt: String? = null,
+        forceReload: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         val activeFile = _config.value.activeFile
-        val remoteResult = webDavClient.getFile(activeFile)
+        _syncStatus.value = SyncStatus(
+            status = SyncStateStatus.SYNCING,
+            message = "Comprobando cambios...",
+            phase = "Comprobando firmas en servidor..."
+        )
+
+        // Fetch clicks, recent folders, read-later, and synced preferences concurrently
+        coroutineScope {
+            val sideJob1 = async { fetchClicksAndRecentFoldersRemote() }
+            val sideJob2 = async { fetchReadLaterRemote() }
+            val sideJob3 = async { loadSyncedPreferences() }
+            sideJob1.await()
+            sideJob2.await()
+            sideJob3.await()
+        }
+
+        val pending = getPendingSharedEntries()
+        val storedState = indexManager.getFileState(activeFile)
+        val hasPopulatedIndex = _tree.value.isNotEmpty() && (storedState?.totalItems ?: 0) > 0
+
+        // Fast HEAD check: skip downloading if ETag / Last-Modified matches stored state and no pending local shares exist
+        if (!forceReload && !forcePromptPassword && pending.isEmpty() && hasPopulatedIndex && storedState != null &&
+            (storedState.etag.isNotBlank() || storedState.lastModifiedHeader.isNotBlank())
+        ) {
+            val headRes = webDavClient.headFile(activeFile)
+            if (headRes.isSuccess) {
+                val head = headRes.getOrThrow()
+                val etagMatches = head.etag.isNotBlank() && storedState.etag.isNotBlank() && head.etag == storedState.etag
+                val modMatches = head.etag.isBlank() && head.lastModified.isNotBlank() &&
+                    storedState.lastModifiedHeader.isNotBlank() && head.lastModified == storedState.lastModifiedHeader
+                if (etagMatches || modMatches) {
+                    indexManager.updateFileStateTimestamps(activeFile)
+                    _syncStatus.value = SyncStatus(
+                        status = SyncStateStatus.SUCCESS,
+                        message = "Sin cambios (SQLite al día)",
+                        lastSyncTime = System.currentTimeMillis(),
+                        processedItems = storedState.totalItems,
+                        totalItems = storedState.totalItems,
+                        skippedItems = storedState.totalItems,
+                        updatedItems = 0,
+                        phase = "Al día"
+                    )
+                    return@withContext Result.success(Unit)
+                }
+            }
+        }
+
+        _syncStatus.value = SyncStatus(
+            status = SyncStateStatus.SYNCING,
+            message = "Descargando $activeFile...",
+            phase = "Descargando cambios..."
+        )
+
+        val useCondHeaders = !forceReload && !forcePromptPassword && pending.isEmpty() && hasPopulatedIndex && storedState != null
+        val remoteResult = webDavClient.getFileWithMetadata(
+            fileName = activeFile,
+            ifNoneMatch = if (useCondHeaders) storedState?.etag else null,
+            ifModifiedSince = if (useCondHeaders && storedState?.etag.isNullOrBlank()) storedState?.lastModifiedHeader else null
+        )
 
         if (remoteResult.isSuccess) {
-            var content = remoteResult.getOrThrow()
+            val response = remoteResult.getOrThrow()
+            if (response.notModified && hasPopulatedIndex) {
+                indexManager.updateFileStateTimestamps(activeFile, etag = response.etag, lastModifiedHeader = response.lastModified)
+                val total = storedState?.totalItems ?: 0
+                _syncStatus.value = SyncStatus(
+                    status = SyncStateStatus.SUCCESS,
+                    message = "Sin cambios (304)",
+                    lastSyncTime = System.currentTimeMillis(),
+                    processedItems = total,
+                    totalItems = total,
+                    skippedItems = total,
+                    updatedItems = 0,
+                    phase = "Al día"
+                )
+                return@withContext Result.success(Unit)
+            }
+
+            var content = response.content
             if (FloccusCrypto.isContentEncrypted(content)) {
                 val pass = providedPass ?: prefs.getString("enc_pass_$activeFile", null)
                 val salt = providedSalt ?: prefs.getString("enc_salt_$activeFile", activeFile) ?: activeFile
@@ -321,7 +432,6 @@ class BookmarkRepository private constructor(private val context: Context) {
 
                 try {
                     content = FloccusCrypto.decryptAES(pass, content, salt)
-                    // Decryption succeeded, cache pass
                     prefs.edit()
                         .putString("enc_pass_$activeFile", pass)
                         .putString("enc_salt_$activeFile", salt)
@@ -340,45 +450,92 @@ class BookmarkRepository private constructor(private val context: Context) {
                 _isPasswordRequired.value = false
             }
 
+            val fileSignature = NetscapeBookmarkParser.computeSha256(content)
+            if (pending.isEmpty() && hasPopulatedIndex && storedState != null && storedState.fileSignature == fileSignature) {
+                indexManager.updateFileStateTimestamps(
+                    activeFile = activeFile,
+                    etag = response.etag,
+                    lastModifiedHeader = response.lastModified,
+                    fileSignature = fileSignature
+                )
+                val total = storedState.totalItems
+                _syncStatus.value = SyncStatus(
+                    status = SyncStateStatus.SUCCESS,
+                    message = "Sin cambios (firma verificada)",
+                    lastSyncTime = System.currentTimeMillis(),
+                    processedItems = total,
+                    totalItems = total,
+                    skippedItems = total,
+                    updatedItems = 0,
+                    phase = "Al día"
+                )
+                return@withContext Result.success(Unit)
+            }
+
             val parsedTree = NetscapeBookmarkParser.parse(content)
-            val pending = getPendingSharedEntries()
+            val workingTree = parsedTree.map { it.deepCopy() }.toMutableList()
+            var addedPendingAny = false
             if (pending.isNotEmpty()) {
-                val mutableTree = parsedTree.map { it.deepCopy() }.toMutableList()
-                var addedAny = false
                 pending.forEach { entry ->
-                    val targetFolder = resolveOrCreateShareFolder(mutableTree, entry.folderId, entry.folderTitle)
+                    val targetFolder = resolveOrCreateShareFolder(workingTree, entry.folderId, entry.folderTitle)
                     val existingUrls = flattenBookmarks(listOf(targetFolder)).map { it.url }.toSet()
                     if (!existingUrls.contains(entry.item.url)) {
                         val copy = entry.item.copy(parentId = targetFolder.id)
                         targetFolder.children.add(copy)
-                        addedAny = true
+                        addedPendingAny = true
                     }
                 }
-                _tree.value = mutableTree
-                prewarmFavicons(mutableTree)
-                val serialized = NetscapeBookmarkParser.serialize(mutableTree)
-                saveLocalCache(serialized)
-                if (addedAny) {
-                    scope.launch {
-                        uploadToServer()
+            }
+
+            val emitProgressive = _tree.value.isEmpty()
+            val syncResult = treeMutex.withLock {
+                val res = indexManager.syncTreeIncremental(
+                    activeFile = activeFile,
+                    tree = workingTree,
+                    fallbackDatesMap = _clicksData.value.dates,
+                    fileSignature = fileSignature,
+                    etag = response.etag,
+                    lastModifiedHeader = response.lastModified,
+                    emitProgressiveTree = emitProgressive
+                ) { processed, total, skipped, updated, partialTree ->
+                    if (partialTree != null && partialTree.isNotEmpty()) {
+                        _tree.value = partialTree
                     }
+                    _syncStatus.value = SyncStatus(
+                        status = SyncStateStatus.SYNCING,
+                        message = "Indexando $processed/$total...",
+                        processedItems = processed,
+                        totalItems = total,
+                        skippedItems = skipped,
+                        updatedItems = updated,
+                        phase = if (skipped > 0) "Actualizando ($skipped omitidos)" else "Indexando en SQLite"
+                    )
                 }
-            } else {
-                _tree.value = parsedTree
-                saveLocalCache(content)
-                prewarmFavicons(parsedTree)
+                _tree.value = workingTree
+                val serializedToCache = NetscapeBookmarkParser.serialize(workingTree)
+                saveLocalCache(serializedToCache)
+                res
+            }
+
+            prewarmFavicons(workingTree)
+            if (addedPendingAny) {
+                scope.launch { uploadToServer() }
             }
 
             _syncStatus.value = SyncStatus(
                 status = SyncStateStatus.SUCCESS,
-                message = "Sincronizado",
-                lastSyncTime = System.currentTimeMillis()
+                message = "Sincronizado (${syncResult.updatedItems} act. · ${syncResult.skippedItems} sin cambios)",
+                lastSyncTime = System.currentTimeMillis(),
+                processedItems = syncResult.totalItems,
+                totalItems = syncResult.totalItems,
+                skippedItems = syncResult.skippedItems,
+                updatedItems = syncResult.updatedItems,
+                phase = "Completado"
             )
             Result.success(Unit)
         } else {
             val err = remoteResult.exceptionOrNull()
             com.example.diagnostics.AppDiagnostics.logError("WEBDAV_SYNC", "Fallo al descargar '$activeFile' (${err?.message ?: "Sin conexión"})", err)
-            // Offline fallback
             _syncStatus.value = SyncStatus(
                 status = SyncStateStatus.OFFLINE,
                 message = "Modo offline activo (${err?.message ?: "Sin conexión"})"
@@ -436,6 +593,7 @@ class BookmarkRepository private constructor(private val context: Context) {
             val ratingsMap = mutableMapOf<String, Int>()
             val datesMap = mutableMapOf<String, Long>()
             val clickLogMap = mutableMapOf<String, MutableList<Long>>()
+            val favoritesSet = mutableSetOf<String>()
 
             if (json.has("clicks")) {
                 val cObj = json.getJSONObject("clicks")
@@ -444,6 +602,10 @@ class BookmarkRepository private constructor(private val context: Context) {
             if (json.has("pinned")) {
                 val pArr = json.getJSONArray("pinned")
                 for (i in 0 until pArr.length()) pinnedSet.add(pArr.getString(i))
+            }
+            if (json.has("favorites")) {
+                val fArr = json.getJSONArray("favorites")
+                for (i in 0 until fArr.length()) favoritesSet.add(fArr.getString(i))
             }
             if (json.has("ratings")) {
                 val rObj = json.getJSONObject("ratings")
@@ -468,7 +630,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                 }
             }
 
-            val data = ClicksData(clicksMap, pinnedSet, ratingsMap, datesMap, clickLogMap)
+            val data = ClicksData(clicksMap, pinnedSet, ratingsMap, datesMap, clickLogMap, favoritesSet)
             _clicksData.value = data
             saveClicksCache(data)
         } catch (_: Exception) {}
@@ -515,11 +677,11 @@ class BookmarkRepository private constructor(private val context: Context) {
     }
 
     suspend fun uploadToServer(skipEncryption: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
-        _syncStatus.value = SyncStatus(status = SyncStateStatus.SYNCING, message = "Subiendo cambios...")
+        _syncStatus.value = SyncStatus(status = SyncStateStatus.SYNCING, message = "Subiendo cambios...", phase = "Subiendo cambios...")
         val activeFile = _config.value.activeFile
-        var content = NetscapeBookmarkParser.serialize(_tree.value)
+        val plainSerialized = NetscapeBookmarkParser.serialize(_tree.value)
+        var content = plainSerialized
 
-        // Check if encryption is enabled for this file
         val pass = prefs.getString("enc_pass_$activeFile", null)
         val salt = prefs.getString("enc_salt_$activeFile", activeFile) ?: activeFile
         if (!skipEncryption && !pass.isNullOrBlank()) {
@@ -528,13 +690,16 @@ class BookmarkRepository private constructor(private val context: Context) {
 
         val putResult = webDavClient.putFile(activeFile, content)
         if (putResult.isSuccess) {
-            saveLocalCache(NetscapeBookmarkParser.serialize(_tree.value))
+            saveLocalCache(plainSerialized)
+            val fileSig = NetscapeBookmarkParser.computeSha256(plainSerialized)
+            indexManager.updateFileStateTimestamps(activeFile = activeFile, fileSignature = fileSig)
             saveClicksAndRecentFoldersRemote()
             removePendingSharedLinks(getPendingSharedLinks().map { it.url }.toSet())
             _syncStatus.value = SyncStatus(
                 status = SyncStateStatus.SUCCESS,
                 message = "Guardado en servidor",
-                lastSyncTime = System.currentTimeMillis()
+                lastSyncTime = System.currentTimeMillis(),
+                phase = "Completado"
             )
             Result.success(Unit)
         } else {
@@ -560,6 +725,10 @@ class BookmarkRepository private constructor(private val context: Context) {
             val pArr = JSONArray()
             _clicksData.value.pinned.forEach { pArr.put(it) }
             clicksObj.put("pinned", pArr)
+
+            val fArr = JSONArray()
+            _clicksData.value.favorites.forEach { fArr.put(it) }
+            clicksObj.put("favorites", fArr)
 
             val rMap = JSONObject()
             _clicksData.value.ratings.forEach { (k, v) -> rMap.put(k, v) }
@@ -627,8 +796,10 @@ class BookmarkRepository private constructor(private val context: Context) {
             url = url,
             rawTags = rawTags,
             dateAdded = now,
+            lastModified = now,
             icon = meta?.favicon ?: "",
             articleImage = meta?.articleImage ?: "",
+            description = meta?.description ?: "",
             isFolder = false,
             parentId = targetFolderId
         )
@@ -640,6 +811,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                 val createdFolder = BookmarkItem(
                     id = "f_${now}_${(1000..9999).random()}",
                     title = newFolderName.trim(),
+                    dateAdded = now,
                     isFolder = true,
                     parentId = targetFolderId
                 )
@@ -668,54 +840,54 @@ class BookmarkRepository private constructor(private val context: Context) {
                 }
             }
 
-            val newDates = _clicksData.value.dates.toMutableMap()
-            newDates[url] = now
-            val newRatings = _clicksData.value.ratings.toMutableMap()
             if (rating in 1..5) {
+                val newRatings = _clicksData.value.ratings.toMutableMap()
                 newRatings[url] = rating
+                val updatedClicks = _clicksData.value.copy(ratings = newRatings)
+                _clicksData.value = updatedClicks
+                saveClicksCache(updatedClicks)
             }
-            val updatedClicks = _clicksData.value.copy(dates = newDates, ratings = newRatings)
-            _clicksData.value = updatedClicks
-            saveClicksCache(updatedClicks)
 
-            _tree.value = currentList
-            saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
         scheduleAutoUpload()
     }
 
     suspend fun addFolder(name: String, parentId: String?, subName: String?) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         val newFolder = BookmarkItem(
-            id = "f_${System.currentTimeMillis()}_${(1000..9999).random()}",
+            id = "f_${now}_${(1000..9999).random()}",
             title = name.trim(),
+            dateAdded = now,
             isFolder = true,
             parentId = parentId
         )
 
         if (!subName.isNullOrBlank()) {
             val sub = BookmarkItem(
-                id = "f_${System.currentTimeMillis() + 1}_${(1000..9999).random()}",
+                id = "f_${now + 1}_${(1000..9999).random()}",
                 title = subName.trim(),
+                dateAdded = now,
                 isFolder = true,
                 parentId = newFolder.id
             )
             newFolder.children.add(sub)
         }
 
-        val currentList = _tree.value.toMutableList()
-        if (parentId == null) {
-            currentList.add(0, newFolder)
-        } else {
-            val parent = findFolderById(currentList, parentId)
-            if (parent != null) {
-                parent.children.add(0, newFolder)
-            } else {
+        treeMutex.withLock {
+            val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
+            if (parentId == null) {
                 currentList.add(0, newFolder)
+            } else {
+                val parent = findFolderById(currentList, parentId)
+                if (parent != null) {
+                    parent.children.add(0, newFolder)
+                } else {
+                    currentList.add(0, newFolder)
+                }
             }
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
-
-        _tree.value = currentList
-        saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
         scheduleAutoUpload()
     }
 
@@ -734,6 +906,7 @@ class BookmarkRepository private constructor(private val context: Context) {
 
             val oldUrl = item.url
             item.title = newTitle.trim()
+            item.lastModified = System.currentTimeMillis()
 
             if (!isFolder) {
                 item.url = newUrl.trim()
@@ -743,6 +916,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                 val data = _clicksData.value
                 val newClicks = data.clicks.toMutableMap()
                 val newPinned = data.pinned.toMutableSet()
+                val newFavorites = data.favorites.toMutableSet()
                 val newDates = data.dates.toMutableMap()
                 val newRatings = data.ratings.toMutableMap()
                 val newClickLog = data.clickLog.toMutableMap()
@@ -760,8 +934,14 @@ class BookmarkRepository private constructor(private val context: Context) {
                         newPinned.remove(oldUrl)
                         newPinned.add(item.url)
                     }
-                    newDates[item.url] = System.currentTimeMillis()
-                    newDates.remove(oldUrl)
+                    if (newFavorites.contains(oldUrl)) {
+                        newFavorites.remove(oldUrl)
+                        newFavorites.add(item.url)
+                    }
+                    newDates[oldUrl]?.let {
+                        newDates[item.url] = it
+                        newDates.remove(oldUrl)
+                    }
                     newRatings.remove(oldUrl)
                 }
 
@@ -770,7 +950,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                 } else {
                     newRatings.remove(item.url)
                 }
-                val updatedClicks = ClicksData(newClicks, newPinned, newRatings, newDates, newClickLog)
+                val updatedClicks = ClicksData(newClicks, newPinned, newRatings, newDates, newClickLog, newFavorites)
                 _clicksData.value = updatedClicks
                 saveClicksCache(updatedClicks)
             }
@@ -781,8 +961,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                 }
             }
 
-            _tree.value = currentList
-            saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
         scheduleAutoUpload()
     }
@@ -790,31 +969,53 @@ class BookmarkRepository private constructor(private val context: Context) {
     suspend fun deleteItem(id: String, isFolder: Boolean) = withContext(Dispatchers.IO) {
         treeMutex.withLock {
             val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
-            removeItemRecursive(currentList, id)
-            _tree.value = currentList
-            saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+            val updatedClicks = _clicksData.value.deepCopy()
+            val removed = removeItemRecursive(currentList, id, updatedClicks)
+            if (removed) {
+                _clicksData.value = updatedClicks
+                saveClicksCache(updatedClicks)
+            }
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
         scheduleAutoUpload()
     }
 
-    private fun removeItemRecursive(nodes: MutableList<BookmarkItem>, id: String): Boolean {
+    private fun removeItemRecursive(nodes: MutableList<BookmarkItem>, id: String, targetClicks: ClicksData): Boolean {
         val iter = nodes.iterator()
         while (iter.hasNext()) {
             val n = iter.next()
             if (n.id == id) {
-                if (!n.isFolder && n.url.isNotBlank()) {
-                    _clicksData.value.clicks.remove(n.url)
-                    _clicksData.value.pinned.remove(n.url)
-                    _clicksData.value.ratings.remove(n.url)
-                    _clicksData.value.dates.remove(n.url)
-                    _clicksData.value.clickLog.remove(n.url)
-                }
+                removeClicksForBranch(n, targetClicks)
                 iter.remove()
                 return true
             }
-            if (n.isFolder && removeItemRecursive(n.children, id)) return true
+            if (n.isFolder && removeItemRecursive(n.children, id, targetClicks)) return true
         }
         return false
+    }
+
+    private fun removeClicksForBranch(node: BookmarkItem, targetClicks: ClicksData) {
+        if (!node.isFolder && node.url.isNotBlank()) {
+            targetClicks.clicks.remove(node.url)
+            targetClicks.pinned.remove(node.url)
+            targetClicks.favorites.remove(node.url)
+            targetClicks.ratings.remove(node.url)
+            targetClicks.dates.remove(node.url)
+            targetClicks.clickLog.remove(node.url)
+        } else if (node.isFolder) {
+            node.children.forEach { removeClicksForBranch(it, targetClicks) }
+        }
+    }
+
+    suspend fun restoreTreeSnapshot(snapshotTree: List<BookmarkItem>, snapshotClicks: ClicksData) = withContext(Dispatchers.IO) {
+        treeMutex.withLock {
+            val restoredTree = snapshotTree.map { it.deepCopy() }
+            val restoredClicks = snapshotClicks.deepCopy()
+            _clicksData.value = restoredClicks
+            saveClicksCache(restoredClicks)
+            persistTreeToLocalAndSqliteLocked(restoredTree)
+        }
+        scheduleAutoUpload()
     }
 
     fun togglePin(url: String) {
@@ -827,9 +1028,7 @@ class BookmarkRepository private constructor(private val context: Context) {
             } else {
                 newPinned.remove(url)
             }
-            val newDates = data.dates.toMutableMap()
-            newDates[url] = System.currentTimeMillis()
-            val newData = data.copy(pinned = newPinned, dates = newDates)
+            val newData = data.copy(pinned = newPinned)
             _clicksData.value = newData
             saveClicksCache(newData)
 
@@ -837,13 +1036,27 @@ class BookmarkRepository private constructor(private val context: Context) {
                 treeMutex.withLock {
                     val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
                     if (moveUrlToTopInParentList(currentList, url)) {
-                        _tree.value = currentList
-                        saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+                        persistTreeToLocalAndSqliteLocked(currentList)
                     }
                 }
             }
             scheduleAutoUpload()
         }
+    }
+
+    fun toggleFavorite(url: String, forceState: Boolean? = null): Boolean {
+        if (url.isBlank()) return false
+        val data = _clicksData.value
+        val newFavorites = data.favorites.toMutableSet()
+        val willFavorite = forceState ?: !newFavorites.contains(url)
+        if (willFavorite) newFavorites.add(url) else newFavorites.remove(url)
+        val newData = data.copy(favorites = newFavorites)
+        _clicksData.value = newData
+        scope.launch(Dispatchers.IO) {
+            saveClicksCache(newData)
+            scheduleAutoUpload()
+        }
+        return willFavorite
     }
 
     private fun moveUrlToTopInParentList(nodes: MutableList<BookmarkItem>, url: String): Boolean {
@@ -892,9 +1105,7 @@ class BookmarkRepository private constructor(private val context: Context) {
             } else {
                 newRatings[url] = rating
             }
-            val newDates = data.dates.toMutableMap()
-            newDates[url] = System.currentTimeMillis()
-            val newData = data.copy(ratings = newRatings, dates = newDates)
+            val newData = data.copy(ratings = newRatings)
             _clicksData.value = newData
             saveClicksCache(newData)
             scheduleAutoUpload()
@@ -907,180 +1118,262 @@ class BookmarkRepository private constructor(private val context: Context) {
 
     suspend fun bulkMoveItemsPosition(ids: Set<String>, targetPosition: Int) = withContext(Dispatchers.IO) {
         if (ids.isEmpty()) return@withContext
-        val currentList = _tree.value.toMutableList()
-        val allTotalBookmarks = flattenBookmarks(currentList)
-        val validPos = targetPosition.coerceIn(1, allTotalBookmarks.size.coerceAtLeast(1))
+        treeMutex.withLock {
+            val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
+            val allTotalBookmarks = flattenBookmarks(currentList)
+            val validPos = targetPosition.coerceIn(1, allTotalBookmarks.size.coerceAtLeast(1))
 
-        val movedItems = mutableListOf<BookmarkItem>()
+            val movedItems = mutableListOf<BookmarkItem>()
 
-        fun extractFromTree(nodes: MutableList<BookmarkItem>) {
-            val iter = nodes.iterator()
-            while (iter.hasNext()) {
-                val n = iter.next()
-                if (ids.contains(n.id)) {
-                    movedItems.add(n)
-                    iter.remove()
-                } else if (n.isFolder) {
-                    extractFromTree(n.children)
-                }
-            }
-        }
-        extractFromTree(currentList)
-
-        var bookmarkCounter = 0
-        var inserted = false
-
-        fun insertAtTarget(nodes: MutableList<BookmarkItem>): Boolean {
-            var i = 0
-            while (i < nodes.size) {
-                if (nodes[i].isFolder) {
-                    if (insertAtTarget(nodes[i].children)) return true
-                } else {
-                    bookmarkCounter++
-                    if (bookmarkCounter == validPos) {
-                        movedItems.forEach { it.parentId = nodes[i].parentId }
-                        nodes.addAll(i, movedItems)
-                        inserted = true
-                        return true
+            fun extractFromTree(nodes: MutableList<BookmarkItem>) {
+                val iter = nodes.iterator()
+                while (iter.hasNext()) {
+                    val n = iter.next()
+                    if (ids.contains(n.id)) {
+                        movedItems.add(n)
+                        iter.remove()
+                    } else if (n.isFolder) {
+                        extractFromTree(n.children)
                     }
                 }
-                i++
             }
-            return false
+            extractFromTree(currentList)
+
+            var bookmarkCounter = 0
+            var inserted = false
+
+            fun insertAtTarget(nodes: MutableList<BookmarkItem>): Boolean {
+                var i = 0
+                while (i < nodes.size) {
+                    if (nodes[i].isFolder) {
+                        if (insertAtTarget(nodes[i].children)) return true
+                    } else {
+                        bookmarkCounter++
+                        if (bookmarkCounter == validPos) {
+                            movedItems.forEach { it.parentId = nodes[i].parentId }
+                            nodes.addAll(i, movedItems)
+                            inserted = true
+                            return true
+                        }
+                    }
+                    i++
+                }
+                return false
+            }
+
+            insertAtTarget(currentList)
+
+            if (!inserted) {
+                movedItems.forEach { it.parentId = null }
+                currentList.addAll(movedItems)
+            }
+
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
-
-        insertAtTarget(currentList)
-
-        if (!inserted) {
-            movedItems.forEach { it.parentId = null }
-            currentList.addAll(movedItems)
-        }
-
-        _tree.value = currentList
-        saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
         scheduleAutoUpload()
     }
 
     suspend fun bulkGroupSelected(ids: Set<String>, groupName: String) = withContext(Dispatchers.IO) {
-        val currentList = _tree.value.toMutableList()
-        val allBookmarks = flattenBookmarks(currentList)
-        val targets = allBookmarks.filter { ids.contains(it.id) }
+        batchSetGroupName(ids, groupName, moveToFolderId = null)
+    }
 
-        targets.forEach { b ->
-            val raw = if (b.title.contains("::")) b.title.split("::").drop(1).joinToString("::").trim() else b.title.trim()
-            b.title = if (groupName.isNotBlank()) "$groupName :: $raw" else raw
-            _clicksData.value.dates[b.url] = System.currentTimeMillis()
+    suspend fun batchSetGroupName(
+        ids: Set<String>,
+        groupName: String,
+        moveToFolderId: String? = null,
+        shouldMoveToFolder: Boolean = false
+    ) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        val cleanGroup = groupName.trim()
+        treeMutex.withLock {
+            val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
+            val allBookmarks = flattenBookmarks(currentList)
+            val targets = allBookmarks.filter { ids.contains(it.id) }
+            val now = System.currentTimeMillis()
+
+            targets.forEach { b ->
+                val raw = if (b.title.contains("::")) b.title.split("::", limit = 2).last().trim() else b.title.trim()
+                b.title = if (cleanGroup.isNotBlank()) "$cleanGroup :: $raw" else raw
+                b.lastModified = now
+            }
+
+            if (shouldMoveToFolder) {
+                val movedItems = mutableListOf<BookmarkItem>()
+                fun extract(nodes: MutableList<BookmarkItem>) {
+                    val iter = nodes.iterator()
+                    while (iter.hasNext()) {
+                        val n = iter.next()
+                        if (!n.isFolder && ids.contains(n.id)) {
+                            movedItems.add(n)
+                            iter.remove()
+                        } else if (n.isFolder) {
+                            extract(n.children)
+                        }
+                    }
+                }
+                extract(currentList)
+                if (moveToFolderId == null) {
+                    movedItems.forEach {
+                        it.parentId = null
+                        currentList.add(it)
+                    }
+                } else {
+                    val targetFolder = findFolderById(currentList, moveToFolderId)
+                    if (targetFolder != null) {
+                        movedItems.forEach {
+                            it.parentId = moveToFolderId
+                            targetFolder.children.add(it)
+                        }
+                    } else {
+                        movedItems.forEach { it.parentId = null }
+                        currentList.addAll(movedItems)
+                    }
+                }
+            }
+
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
-
-        _tree.value = currentList
-        saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
         scheduleAutoUpload()
     }
 
-    suspend fun bulkMoveSelected(ids: Set<String>, targetFolderId: String?) = withContext(Dispatchers.IO) {
-        val currentList = _tree.value.toMutableList()
-        val movedItems = mutableListOf<BookmarkItem>()
-
-        fun extract(nodes: MutableList<BookmarkItem>) {
-            val iter = nodes.iterator()
-            while (iter.hasNext()) {
-                val n = iter.next()
-                if (ids.contains(n.id)) {
-                    movedItems.add(n)
-                    iter.remove()
-                } else if (n.isFolder) {
-                    extract(n.children)
+    suspend fun renameOrMergeGroup(oldName: String, newName: String): Int = withContext(Dispatchers.IO) {
+        val oldTrim = oldName.trim()
+        val newTrim = newName.trim()
+        if (oldTrim.isBlank()) return@withContext 0
+        var count = 0
+        treeMutex.withLock {
+            val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
+            val allBookmarks = flattenBookmarks(currentList)
+            val now = System.currentTimeMillis()
+            allBookmarks.forEach { b ->
+                val idx = b.title.indexOf("::")
+                if (idx >= 0) {
+                    val gName = NetscapeBookmarkParser.unescapeHtml(b.title.substring(0, idx).trim())
+                    if (gName.equals(oldTrim, ignoreCase = false)) {
+                        val rest = b.title.substring(idx + 2).trim()
+                        b.title = if (newTrim.isNotBlank()) "$newTrim :: $rest" else rest
+                        b.lastModified = now
+                        count++
+                    }
                 }
             }
-        }
-        extract(currentList)
-
-        if (targetFolderId == null) {
-            movedItems.forEach {
-                it.parentId = null
-                currentList.add(it)
+            if (count > 0) {
+                persistTreeToLocalAndSqliteLocked(currentList)
             }
-        } else {
-            val targetFolder = findFolderById(currentList, targetFolderId)
-            if (targetFolder != null) {
+        }
+        if (count > 0) scheduleAutoUpload()
+        count
+    }
+
+    suspend fun bulkMoveSelected(ids: Set<String>, targetFolderId: String?) = withContext(Dispatchers.IO) {
+        treeMutex.withLock {
+            val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
+            val movedItems = mutableListOf<BookmarkItem>()
+
+            fun extract(nodes: MutableList<BookmarkItem>) {
+                val iter = nodes.iterator()
+                while (iter.hasNext()) {
+                    val n = iter.next()
+                    if (ids.contains(n.id)) {
+                        movedItems.add(n)
+                        iter.remove()
+                    } else if (n.isFolder) {
+                        extract(n.children)
+                    }
+                }
+            }
+            extract(currentList)
+
+            if (targetFolderId == null) {
                 movedItems.forEach {
-                    it.parentId = targetFolderId
-                    targetFolder.children.add(it)
+                    it.parentId = null
+                    currentList.add(it)
                 }
             } else {
-                currentList.addAll(movedItems)
+                val targetFolder = findFolderById(currentList, targetFolderId)
+                if (targetFolder != null) {
+                    movedItems.forEach {
+                        it.parentId = targetFolderId
+                        targetFolder.children.add(it)
+                    }
+                } else {
+                    movedItems.forEach { it.parentId = null }
+                    currentList.addAll(movedItems)
+                }
             }
-        }
 
-        _tree.value = currentList
-        saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+            persistTreeToLocalAndSqliteLocked(currentList)
+        }
         scheduleAutoUpload()
     }
 
     suspend fun bulkDeleteSelected(ids: Set<String>) = withContext(Dispatchers.IO) {
-        val currentList = _tree.value.toMutableList()
-        fun remove(nodes: MutableList<BookmarkItem>) {
-            val iter = nodes.iterator()
-            while (iter.hasNext()) {
-                val n = iter.next()
-                if (ids.contains(n.id)) {
-                    if (!n.isFolder && n.url.isNotBlank()) {
-                        _clicksData.value.clicks.remove(n.url)
-                        _clicksData.value.pinned.remove(n.url)
-                        _clicksData.value.ratings.remove(n.url)
-                        _clicksData.value.dates.remove(n.url)
+        treeMutex.withLock {
+            val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
+            val updatedClicks = _clicksData.value.deepCopy()
+            fun remove(nodes: MutableList<BookmarkItem>) {
+                val iter = nodes.iterator()
+                while (iter.hasNext()) {
+                    val n = iter.next()
+                    if (ids.contains(n.id)) {
+                        removeClicksForBranch(n, updatedClicks)
+                        iter.remove()
+                    } else if (n.isFolder) {
+                        remove(n.children)
                     }
-                    iter.remove()
-                } else if (n.isFolder) {
-                    remove(n.children)
                 }
             }
+            remove(currentList)
+            _clicksData.value = updatedClicks
+            saveClicksCache(updatedClicks)
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
-        remove(currentList)
-        _tree.value = currentList
-        saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
         scheduleAutoUpload()
     }
 
     suspend fun groupYouTubeVideos() = withContext(Dispatchers.IO) {
-        val currentList = _tree.value.toMutableList()
-        var ytFolder = findFolderByName(currentList, "Vídeos de Youtube") ?: findFolderByName(currentList, "YouTube")
-        if (ytFolder == null) {
-            ytFolder = BookmarkItem(
-                id = "f_${System.currentTimeMillis()}_yt",
-                title = "Vídeos de Youtube",
-                isFolder = true
-            )
-            currentList.add(0, ytFolder)
-        }
+        var changed = false
+        treeMutex.withLock {
+            val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
+            var ytFolder = findFolderByName(currentList, "Vídeos de Youtube") ?: findFolderByName(currentList, "YouTube")
+            if (ytFolder == null) {
+                ytFolder = BookmarkItem(
+                    id = "f_${System.currentTimeMillis()}_yt",
+                    title = "Vídeos de Youtube",
+                    dateAdded = System.currentTimeMillis(),
+                    isFolder = true
+                )
+                currentList.add(0, ytFolder)
+            }
 
-        val ytRegex = "(?i)(?:youtube\\.com/(?:[^/]+/.*|(?:v|e(?:mbed)?)/|.*[?&]v=)|youtu\\.be/)".toRegex()
-        val ytItems = mutableListOf<BookmarkItem>()
+            val ytRegex = "(?i)(?:youtube\\.com/(?:[^/]+/.*|(?:v|e(?:mbed)?)/|.*[?&]v=)|youtu\\.be/)".toRegex()
+            val ytItems = mutableListOf<BookmarkItem>()
 
-        fun extract(nodes: MutableList<BookmarkItem>) {
-            val iter = nodes.iterator()
-            while (iter.hasNext()) {
-                val n = iter.next()
-                if (n.id == ytFolder.id) continue
-                if (!n.isFolder && n.url.contains(ytRegex)) {
-                    ytItems.add(n)
-                    iter.remove()
-                } else if (n.isFolder) {
-                    extract(n.children)
+            fun extract(nodes: MutableList<BookmarkItem>) {
+                val iter = nodes.iterator()
+                while (iter.hasNext()) {
+                    val n = iter.next()
+                    if (n.id == ytFolder.id) continue
+                    if (!n.isFolder && n.url.contains(ytRegex)) {
+                        ytItems.add(n)
+                        iter.remove()
+                    } else if (n.isFolder) {
+                        extract(n.children)
+                    }
                 }
             }
-        }
-        extract(currentList)
+            extract(currentList)
 
-        if (ytItems.isNotEmpty()) {
-            ytItems.forEach {
-                it.parentId = ytFolder.id
-                ytFolder.children.add(it)
+            if (ytItems.isNotEmpty()) {
+                ytItems.forEach {
+                    it.parentId = ytFolder.id
+                    ytFolder.children.add(it)
+                }
+                persistTreeToLocalAndSqliteLocked(currentList)
+                changed = true
             }
-            _tree.value = currentList
-            saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
-            scheduleAutoUpload()
         }
+        if (changed) scheduleAutoUpload()
     }
 
     fun recordAppActive() {
@@ -1276,15 +1569,17 @@ class BookmarkRepository private constructor(private val context: Context) {
             title = resolvedTitle,
             url = url,
             dateAdded = now,
+            lastModified = now,
             icon = meta?.favicon ?: "",
             articleImage = meta?.articleImage ?: "",
+            description = meta?.description ?: "",
             isFolder = false
         )
 
         var targetFolderId = ""
         var targetFolderTitle = "Compartido Android"
 
-        // 1. ALWAYS save immediately to local state and local cache (zero lag, zero link loss)
+        // 1. ALWAYS save immediately to local state, SQLite, and disk cache (zero lag, zero link loss)
         treeMutex.withLock {
             ensureLocalCacheLoaded()
             val currentList = _tree.value.map { it.deepCopy() }.toMutableList()
@@ -1294,12 +1589,7 @@ class BookmarkRepository private constructor(private val context: Context) {
             newItem.parentId = folder.id
             folder.children.add(newItem)
 
-            val newDates = _clicksData.value.dates.toMutableMap()
-            newDates[url] = now
-            _clicksData.value = _clicksData.value.copy(dates = newDates)
-
-            _tree.value = currentList
-            saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+            persistTreeToLocalAndSqliteLocked(currentList)
             addPendingSharedLink(newItem, folder.id, folder.title)
         }
 
@@ -1349,8 +1639,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                     val putResult = webDavClient.putFile(targetFile, updatedContent)
                     if (putResult.isSuccess) {
                         treeMutex.withLock {
-                            _tree.value = remoteTree
-                            saveLocalCache(NetscapeBookmarkParser.serialize(remoteTree))
+                            persistTreeToLocalAndSqliteLocked(remoteTree)
                         }
                         removePendingSharedLinks(syncedUrls)
                         _syncStatus.value = SyncStatus(
@@ -1531,8 +1820,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                 return@withLock
             }
             moveSingleNodeToFolder(currentList, id, isFolder, targetFolderId)
-            _tree.value = currentList
-            saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+            persistTreeToLocalAndSqliteLocked(currentList)
             moved = true
         }
         if (moved) scheduleAutoUpload()
@@ -1593,7 +1881,7 @@ class BookmarkRepository private constructor(private val context: Context) {
         }.sortedWith(compareByDescending<DomainGroup> { it.clicks }.thenByDescending { it.count })
     }
 
-    private object KeywordAnalyzer {
+    internal object KeywordAnalyzer {
         private val stopwords = setOf(
             "a","aca","ahi","ajena","ajenas","ajeno","ajenos","al","algo","algun","alguna","algunas","alguno","algunos",
             "alla","alli","ambos","ante","antes","aquel","aquella","aquellas","aquello","aquellos","aqui","arriba",
@@ -1799,8 +2087,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                 }
             }
             if (movedCount > 0) {
-                _tree.value = currentList
-                saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+                persistTreeToLocalAndSqliteLocked(currentList)
             }
         }
         if (movedCount > 0) scheduleAutoUpload()
@@ -1834,6 +2121,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                     val created = BookmarkItem(
                         id = "f_${nowBase}_${(1000..9999).random()}",
                         title = cleanName,
+                        dateAdded = nowBase,
                         isFolder = true,
                         parentId = targetFolderId
                     )
@@ -1843,14 +2131,12 @@ class BookmarkRepository private constructor(private val context: Context) {
                         findFolderById(currentList, targetFolderId)?.children?.add(created) ?: currentList.add(created.copy(parentId = null))
                     }
                     resolvedTargetId = created.id
-                    _tree.value = currentList
-                    saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+                    persistTreeToLocalAndSqliteLocked(currentList)
                 }
             }
         }
 
         val fetchedItems = mutableListOf<BookmarkItem>()
-        val newDates = _clicksData.value.dates.toMutableMap()
         urls.forEachIndexed { index, url ->
             onProgress(index + 1, urls.size, url)
             val meta = withTimeoutOrNull(1800L) { metadataFetcher.fetchMetadata(url) }
@@ -1860,15 +2146,16 @@ class BookmarkRepository private constructor(private val context: Context) {
                 url
             }
             val ts = System.currentTimeMillis()
-            newDates[url] = ts
             fetchedItems.add(
                 BookmarkItem(
                     id = "b_${ts}_${(1000..9999).random()}",
                     title = resolvedTitle,
                     url = url,
                     dateAdded = ts,
+                    lastModified = ts,
                     icon = meta?.favicon ?: "",
                     articleImage = meta?.articleImage ?: "",
+                    description = meta?.description ?: "",
                     isFolder = false,
                     parentId = resolvedTargetId
                 )
@@ -1887,11 +2174,7 @@ class BookmarkRepository private constructor(private val context: Context) {
                     currentList.add(item)
                 }
             }
-            val updatedClicks = _clicksData.value.copy(dates = newDates)
-            _clicksData.value = updatedClicks
-            saveClicksCache(updatedClicks)
-            _tree.value = currentList
-            saveLocalCache(NetscapeBookmarkParser.serialize(currentList))
+            persistTreeToLocalAndSqliteLocked(currentList)
         }
         uploadToServer()
         fetchedItems.size
@@ -1954,7 +2237,60 @@ class BookmarkRepository private constructor(private val context: Context) {
         webDavClient.listExtensionFiles().getOrDefault(emptyList())
     }
 
-    // Local Disk Caching
+    // SQLite + Local Disk Persistence
+    private suspend fun persistTreeToLocalAndSqliteLocked(updatedTree: List<BookmarkItem>) {
+        val activeFile = _config.value.activeFile
+        val serialized = NetscapeBookmarkParser.serialize(updatedTree)
+        val fileSig = NetscapeBookmarkParser.computeSha256(serialized)
+        indexManager.syncTreeIncremental(
+            activeFile = activeFile,
+            tree = updatedTree,
+            fallbackDatesMap = _clicksData.value.dates,
+            fileSignature = fileSig,
+            emitProgressiveTree = false
+        )
+        _tree.value = updatedTree
+        saveLocalCache(serialized)
+    }
+
+    suspend fun searchIndexedIds(query: String): Set<String> = withContext(Dispatchers.IO) {
+        indexManager.searchEntryIds(_config.value.activeFile, query)
+    }
+
+    suspend fun fetchReadLaterRemote() = withContext(Dispatchers.IO) {
+        try {
+            val res = webDavClient.getFile(READ_LATER_FILE)
+            if (res.isSuccess) {
+                indexManager.parseAndMergeRemoteReadLater(res.getOrThrow())
+            }
+        } catch (_: Exception) {}
+    }
+
+    suspend fun toggleReadLater(url: String, title: String?): Boolean = withContext(Dispatchers.IO) {
+        val added = indexManager.toggleReadLater(url, title)
+        scope.launch { pushReadLaterRemote() }
+        added
+    }
+
+    suspend fun markReadLaterDone(url: String) = withContext(Dispatchers.IO) {
+        indexManager.removeReadLater(url)
+        scope.launch { pushReadLaterRemote() }
+    }
+
+    private suspend fun pushReadLaterRemote() {
+        try {
+            val json = indexManager.serializeReadLaterJson()
+            webDavClient.putFile(READ_LATER_FILE, json)
+        } catch (e: Exception) {
+            com.example.diagnostics.AppDiagnostics.logWarning("READ_LATER", "Error guardando $READ_LATER_FILE (${e.message})")
+        }
+    }
+
+    suspend fun probeBookmarkUrl(url: String): Triple<Boolean, Int, String> {
+        return webDavClient.checkUrlStatus(url)
+    }
+
+    // Local Disk Caching + SQLite Fast Index Startup
     private fun saveLocalCache(content: String) {
         try {
             val file = File(context.filesDir, "cached_${_config.value.activeFile}")
@@ -1964,15 +2300,36 @@ class BookmarkRepository private constructor(private val context: Context) {
 
     private fun loadLocalCache() {
         try {
-            val file = File(context.filesDir, "cached_${_config.value.activeFile}")
+            val activeFile = _config.value.activeFile
+            val sqliteTree = runBlocking { indexManager.loadTreeFromSqlite(activeFile) }
+            if (sqliteTree.isNotEmpty()) {
+                _tree.value = sqliteTree
+                prewarmFavicons(sqliteTree)
+                return
+            }
+
+            val file = File(context.filesDir, "cached_$activeFile")
             if (file.exists()) {
                 val content = file.readText()
                 if (content.isNotBlank() && !FloccusCrypto.isContentEncrypted(content)) {
                     val parsed = NetscapeBookmarkParser.parse(content)
+                    val fileSig = NetscapeBookmarkParser.computeSha256(content)
+                    runBlocking {
+                        indexManager.syncTreeIncremental(
+                            activeFile = activeFile,
+                            tree = parsed,
+                            fallbackDatesMap = _clicksData.value.dates,
+                            fileSignature = fileSig,
+                            emitProgressiveTree = false
+                        )
+                    }
                     _tree.value = parsed
+                    saveLocalCache(NetscapeBookmarkParser.serialize(parsed))
                     prewarmFavicons(parsed)
+                    return
                 }
             }
+            _tree.value = emptyList()
         } catch (_: Exception) {}
     }
 
@@ -1996,6 +2353,9 @@ class BookmarkRepository private constructor(private val context: Context) {
             val pArr = JSONArray()
             data.pinned.forEach { pArr.put(it) }
             obj.put("pinned", pArr)
+            val fArr = JSONArray()
+            data.favorites.forEach { fArr.put(it) }
+            obj.put("favorites", fArr)
             val rMap = JSONObject()
             data.ratings.forEach { (k, v) -> rMap.put(k, v) }
             obj.put("ratings", rMap)
@@ -2045,5 +2405,161 @@ class BookmarkRepository private constructor(private val context: Context) {
                 _recentFolders.value = emptyList()
             }
         } catch (_: Exception) {}
+    }
+
+    // Recent Searches history (max 8, matching SPA floccus_recent_searches)
+    fun getRecentSearches(): List<String> {
+        return try {
+            val raw = prefs.getString(RECENT_SEARCHES_KEY, null) ?: return emptyList()
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) add(s)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun recordRecentSearch(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return
+        try {
+            val list = getRecentSearches().filter { !it.equals(trimmed, ignoreCase = false) }.toMutableList()
+            list.add(0, trimmed)
+            val arr = JSONArray()
+            list.take(8).forEach { arr.put(it) }
+            prefs.edit().putString(RECENT_SEARCHES_KEY, arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    // Synced Preferences (wdlinks_preferencias.json, last-write-wins timestamp merge)
+    private fun currentSyncedPrefsJson(): String {
+        val cfg = _config.value
+        val ts = if (prefsUpdatedAt > 0L) prefsUpdatedAt else System.currentTimeMillis()
+        val obj = JSONObject().apply {
+            put("version", 1)
+            put("actualizado", SqliteIndexManager.toIsoUtc(ts))
+            if (cfg.isDarkMode != null) put("darkMode", cfg.isDarkMode)
+            put("showArticleImages", cfg.viewMode == "articles")
+            put("showMoodboard", cfg.viewMode == "moodboard")
+            put("openNewPipe", cfg.openWithNewPipe)
+            put("sortMode", cfg.sortMode)
+            put("sortDirection", if (cfg.sortDirection == -1) -1 else 1)
+        }
+        return obj.toString(2)
+    }
+
+    private fun applySyncedPrefs(json: JSONObject, updatedAt: Long) {
+        val cur = _config.value
+        val newDarkMode = if (json.has("darkMode") && !json.isNull("darkMode")) json.optBoolean("darkMode") else cur.isDarkMode
+        val showArticles = if (json.has("showArticleImages")) json.optBoolean("showArticleImages") else (cur.viewMode == "articles")
+        val showMood = if (json.has("showMoodboard")) json.optBoolean("showMoodboard") else (cur.viewMode == "moodboard")
+        val newViewMode = when {
+            showMood -> "moodboard"
+            showArticles -> "articles"
+            json.has("showArticleImages") || json.has("showMoodboard") -> "list"
+            else -> cur.viewMode
+        }
+        val newPipe = if (json.has("openNewPipe")) json.optBoolean("openNewPipe") else cur.openWithNewPipe
+        val newSort = json.optString("sortMode", "").ifBlank { cur.sortMode }
+        val newDir = if (json.has("sortDirection")) {
+            val d = json.optInt("sortDirection", cur.sortDirection)
+            if (d == -1) -1 else 1
+        } else cur.sortDirection
+
+        prefsUpdatedAt = if (updatedAt > 0L) updatedAt else System.currentTimeMillis()
+        prefs.edit().putLong(PREFS_UPDATED_KEY, prefsUpdatedAt).apply()
+
+        updateConfig(
+            cur.copy(
+                isDarkMode = newDarkMode,
+                viewMode = newViewMode,
+                openWithNewPipe = newPipe,
+                sortMode = newSort,
+                sortDirection = newDir
+            ),
+            syncRemote = false
+        )
+    }
+
+    private fun schedulePrefsSyncSave() {
+        prefsUpdatedAt = System.currentTimeMillis()
+        prefs.edit().putLong(PREFS_UPDATED_KEY, prefsUpdatedAt).apply()
+        prefsSyncJob?.cancel()
+        prefsSyncJob = scope.launch {
+            delay(1500)
+            flushPrefsSyncSave()
+        }
+    }
+
+    private suspend fun flushPrefsSyncSave() {
+        try {
+            val remote = webDavClient.getFile(PREFS_SYNC_FILE)
+            if (remote.isSuccess) {
+                val text = remote.getOrThrow()
+                if (text.isNotBlank()) {
+                    val server = JSONObject(text)
+                    val serverAt = SqliteIndexManager.parseIsoToMs(server.optString("actualizado", ""))
+                    if (serverAt > prefsUpdatedAt) {
+                        applySyncedPrefs(server, serverAt)
+                        return
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        try {
+            webDavClient.putFile(PREFS_SYNC_FILE, currentSyncedPrefsJson())
+        } catch (_: Exception) {}
+    }
+
+    suspend fun loadSyncedPreferences() = withContext(Dispatchers.IO) {
+        try {
+            val remote = webDavClient.getFile(PREFS_SYNC_FILE)
+            if (remote.isSuccess) {
+                val text = remote.getOrThrow()
+                if (text.isNotBlank()) {
+                    val server = JSONObject(text)
+                    val isoStr = server.optString("actualizado", "")
+                    val serverAt = if (isoStr.isNotBlank()) SqliteIndexManager.parseIsoToMs(isoStr) else 0L
+                    if (serverAt > prefsUpdatedAt) {
+                        applySyncedPrefs(server, serverAt)
+                        return@withContext
+                    }
+                    if (prefsUpdatedAt > serverAt) {
+                        schedulePrefsSyncSave()
+                    }
+                    return@withContext
+                }
+            }
+        } catch (_: Exception) {}
+        if (prefsUpdatedAt == 0L) {
+            prefsUpdatedAt = System.currentTimeMillis()
+            prefs.edit().putLong(PREFS_UPDATED_KEY, prefsUpdatedAt).apply()
+        }
+    }
+
+    // Export Room SQLite database file (checkpoints WAL first so the copy is complete)
+    suspend fun exportSqliteDatabaseFile(): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            val sqlDb = db.openHelper.writableDatabase
+            try {
+                sqlDb.query("PRAGMA wal_checkpoint(FULL)").use { c ->
+                    while (c.moveToNext()) { /* drain */ }
+                }
+            } catch (_: Exception) {}
+            val dbFile = context.getDatabasePath("wdlinks_index.db")
+            if (!dbFile.exists()) {
+                return@withContext Result.failure(Exception("Base de datos SQLite no encontrada"))
+            }
+            val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val outFile = File(exportsDir, "wdlinks_index.sqlite")
+            dbFile.copyTo(outFile, overwrite = true)
+            Result.success(outFile)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 }

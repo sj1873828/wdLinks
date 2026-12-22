@@ -2,7 +2,12 @@ package com.example.ui.dialogs
 
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -29,13 +34,17 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
@@ -71,11 +80,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.model.BookmarkItem
 import com.example.model.WebDavConfig
+import com.example.parser.NetscapeBookmarkParser
 import com.example.ui.theme.DmMonoFontFamily
 import com.example.ui.theme.GoldStar
 import com.example.ui.theme.GreenAccent
@@ -94,6 +105,20 @@ import com.example.model.ConfigJsonCodec
 import kotlinx.coroutines.delay
 import java.io.File
 
+private val bareDomainRegex = "^[\\w-]+(\\.[\\w-]+)+.*$".toRegex(RegexOption.IGNORE_CASE)
+
+private fun normalizeAddModalUrl(value: String): String {
+    var link = value.trim()
+    if (link.isEmpty()) return ""
+    if (!link.startsWith("http://", ignoreCase = true) &&
+        !link.startsWith("https://", ignoreCase = true) &&
+        bareDomainRegex.matches(link)
+    ) {
+        link = "https://$link"
+    }
+    return link
+}
+
 @Composable
 fun AddBookmarkDialog(
     initialUrl: String,
@@ -103,33 +128,57 @@ fun AddBookmarkDialog(
     currentFolderId: String?,
     metadataFetcher: com.example.network.MetadataFetcher? = null,
     onDismiss: () -> Unit,
-    onConfirm: (title: String, url: String, folderId: String?, newFolderName: String?, groupName: String?, tag: String?, rating: Int) -> Unit
+    onConfirm: (title: String, url: String, folderId: String?, newFolderName: String?, groupName: String?, tag: String?, rating: Int, isFavorite: Boolean, isReadLater: Boolean) -> Unit
 ) {
+    val context = LocalContext.current
+    var urlValue by remember {
+        mutableStateOf(
+            TextFieldValue(
+                text = initialUrl,
+                selection = if (initialUrl.isNotEmpty()) TextRange(0, initialUrl.length) else TextRange.Zero
+            )
+        )
+    }
     var title by remember { mutableStateOf(initialTitle) }
-    var url by remember { mutableStateOf(initialUrl) }
+    var hasUserEditedTitle by remember { mutableStateOf(initialTitle.isNotBlank() && initialUrl.isBlank()) }
+    var urlError by remember { mutableStateOf<String?>(null) }
+
     var groupName by remember { mutableStateOf("") }
     var tag by remember { mutableStateOf("") }
     var rating by remember { mutableIntStateOf(0) }
+    var isFavorite by remember { mutableStateOf(false) }
+    var isReadLater by remember { mutableStateOf(false) }
     var selectedFolderId by remember { mutableStateOf(currentFolderId) }
     var newFolderName by remember { mutableStateOf("") }
     var isCreatingFolder by remember { mutableStateOf(false) }
-    var folderFilter by remember { mutableStateOf("") }
+    var showFolderPickerDialog by remember { mutableStateOf(false) }
     var tagDropdownExpanded by remember { mutableStateOf(false) }
 
     var faviconUrl by remember { mutableStateOf("") }
     var articleImageUrl by remember { mutableStateOf("") }
     var isFetchingMetadata by remember { mutableStateOf(false) }
 
-    // Fetch rich metadata (title, favicon, article image via AllOrigins / proxy :94)
-    LaunchedEffect(url) {
-        val trimmed = url.trim()
-        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+    val urlFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(60)
+        try {
+            urlFocusRequester.requestFocus()
+        } catch (_: Throwable) {}
+    }
+
+    // Debounced metadata fetch: normalizes bare domains, cancels stale fetches on rapid typing,
+    // and never overwrites manually edited titles.
+    LaunchedEffect(urlValue.text) {
+        val normalized = normalizeAddModalUrl(urlValue.text)
+        if (normalized.startsWith("http://", ignoreCase = true) || normalized.startsWith("https://", ignoreCase = true)) {
             if (metadataFetcher != null) {
+                delay(350)
                 isFetchingMetadata = true
                 try {
-                    val meta = metadataFetcher.fetchMetadata(trimmed)
-                    if (title.isBlank() || title == initialTitle || title == trimmed) {
-                        if (meta.title.isNotBlank()) title = meta.title
+                    val meta = metadataFetcher.fetchMetadata(normalized)
+                    if (!hasUserEditedTitle && meta.title.isNotBlank()) {
+                        title = meta.title
                     }
                     if (meta.favicon.isNotBlank()) faviconUrl = meta.favicon
                     if (meta.articleImage.isNotBlank()) articleImageUrl = meta.articleImage
@@ -154,10 +203,26 @@ fun AddBookmarkDialog(
     }
 
     val submitSave: () -> Unit = {
-        if (!submitted && url.isNotBlank()) {
-            submitted = true
-            val finalNewFolder = if (isCreatingFolder && newFolderName.isNotBlank()) newFolderName.trim() else null
-            onConfirm(title, url, selectedFolderId, finalNewFolder, groupName, tag, rating)
+        if (!submitted) {
+            val normalizedUrl = normalizeAddModalUrl(urlValue.text)
+            if (normalizedUrl.isBlank()) {
+                stopCountdown()
+                urlError = "Introduce una URL"
+                Toast.makeText(context, "Introduce una URL", Toast.LENGTH_SHORT).show()
+                try { urlFocusRequester.requestFocus() } catch (_: Throwable) {}
+            } else if (!normalizedUrl.startsWith("http://", ignoreCase = true) &&
+                !normalizedUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                stopCountdown()
+                urlError = "Introduce una URL válida (https://...)"
+                Toast.makeText(context, "Introduce una URL válida", Toast.LENGTH_SHORT).show()
+                try { urlFocusRequester.requestFocus() } catch (_: Throwable) {}
+            } else {
+                submitted = true
+                stopCountdown()
+                val finalNewFolder = if (isCreatingFolder && newFolderName.isNotBlank()) newFolderName.trim() else null
+                onConfirm(title.trim(), normalizedUrl, selectedFolderId, finalNewFolder, groupName.trim(), tag.trim(), rating, isFavorite, isReadLater)
+            }
         }
     }
 
@@ -222,7 +287,7 @@ fun AddBookmarkDialog(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "Añadir Enlace",
+                            text = "Añadir Bookmark",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -258,6 +323,7 @@ fun AddBookmarkDialog(
                 }
 
                 // Rich Preview Box: Image, Favicon, Title
+                val previewUrl = normalizeAddModalUrl(urlValue.text).ifBlank { urlValue.text.trim() }
                 if (articleImageUrl.isNotBlank() || faviconUrl.isNotBlank() || title.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -300,9 +366,9 @@ fun AddBookmarkDialog(
                                         fontSize = 13.sp,
                                         maxLines = 2
                                     )
-                                    if (url.isNotBlank()) {
+                                    if (previewUrl.isNotBlank()) {
                                         Text(
-                                            text = url,
+                                            text = previewUrl,
                                             fontSize = 11.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1
@@ -314,10 +380,44 @@ fun AddBookmarkDialog(
                     }
                 }
 
+                // 1. URL FIRST (auto-focused + selected matching SPA)
+                OutlinedTextField(
+                    value = urlValue,
+                    onValueChange = {
+                        urlValue = it
+                        urlError = null
+                        stopCountdown()
+                    },
+                    label = { Text("URL") },
+                    placeholder = { Text("https://...") },
+                    isError = urlError != null,
+                    supportingText = urlError?.let { err -> { Text(err) } },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Next
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onNext = { submitSave() },
+                        onDone = { submitSave() }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(urlFocusRequester)
+                        .testTag("add_bookmark_url_input")
+                        .then(fieldKeyModifier)
+                )
+
+                // 2. Title SECOND (optional, fetched from page)
                 OutlinedTextField(
                     value = title,
-                    onValueChange = { title = it; stopCountdown() },
-                    label = { Text("Título") },
+                    onValueChange = {
+                        title = it
+                        hasUserEditedTitle = it.isNotBlank()
+                        stopCountdown()
+                    },
+                    label = { Text("Título (opcional, se obtiene de la página)") },
+                    placeholder = { Text("Se detecta automáticamente...") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submitSave() }),
@@ -327,20 +427,7 @@ fun AddBookmarkDialog(
                         .then(fieldKeyModifier)
                 )
 
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it; stopCountdown() },
-                    label = { Text("URL") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submitSave() }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("add_bookmark_url_input")
-                        .then(fieldKeyModifier)
-                )
-
-                // Tags selector + filter
+                // 3. Tag THIRD (filter or select/create)
                 Box {
                     OutlinedTextField(
                         value = tag,
@@ -350,6 +437,7 @@ fun AddBookmarkDialog(
                             if (allTags.isNotEmpty() || it.isNotBlank()) tagDropdownExpanded = true
                         },
                         label = { Text("Etiqueta (ej. #noticias)") },
+                        placeholder = { Text("Filtrar o crear etiqueta (#tag)...") },
                         singleLine = true,
                         trailingIcon = {
                             if (allTags.isNotEmpty()) {
@@ -399,22 +487,9 @@ fun AddBookmarkDialog(
                     }
                 }
 
-                OutlinedTextField(
-                    value = groupName,
-                    onValueChange = { groupName = it; stopCountdown() },
-                    label = { Text("Grupo (opcional, ej. Finanzas)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submitSave() }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("add_bookmark_group_input")
-                        .then(fieldKeyModifier)
-                )
-
-                // 5-star rating selector
+                // 4. Star rating FOURTH
                 Column {
-                    Text("Valoración:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Puntuación:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         (1..5).forEach { star ->
                             IconButton(
@@ -432,10 +507,62 @@ fun AddBookmarkDialog(
                             }
                         }
                     }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isFavorite) MaterialTheme.colorScheme.error.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, if (isFavorite) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    stopCountdown()
+                                    isFavorite = !isFavorite
+                                }
+                                .testTag("add_bookmark_fav_chip")
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                                Text(
+                                    text = if (isFavorite) "❤️ Favorito" else "🤍 Favorito",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isFavorite) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isReadLater) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, if (isReadLater) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    stopCountdown()
+                                    isReadLater = !isReadLater
+                                }
+                                .testTag("add_bookmark_readlater_chip")
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                                Text(
+                                    text = if (isReadLater) "🕐 En Leer después" else "🕐 Leer después",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isReadLater) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
                 }
 
-                // Folder selection + filter + inline creation
-                Text("Guardar en Carpeta:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                // 5. Folder selection + inline filter/creation FIFTH
+                Text("Carpeta:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
@@ -459,81 +586,83 @@ fun AddBookmarkDialog(
                             .then(fieldKeyModifier)
                     )
                 } else {
-                    var folderDropdownExpanded by remember { mutableStateOf(false) }
                     val currentFolderName = remember(selectedFolderId, allFolders) {
-                        allFolders.find { it.first.id == selectedFolderId }?.first?.title ?: "[Inicio / Raíz]"
-                    }
-                    val filteredFolders = remember(allFolders, folderFilter) {
-                        val q = folderFilter.trim()
-                        if (q.isBlank()) allFolders
-                        else allFolders.filter { it.first.title.contains(q, ignoreCase = true) }
+                        allFolders.find { it.first.id == selectedFolderId }?.first?.title
+                            ?.let { NetscapeBookmarkParser.unescapeHtml(it) }
+                            ?: "[Inicio / Raíz]"
                     }
 
-                    OutlinedTextField(
-                        value = folderFilter,
-                        onValueChange = {
-                            folderFilter = it
-                            stopCountdown()
-                            folderDropdownExpanded = true
-                        },
-                        label = { Text("Filtrar o crear carpeta") },
-                        placeholder = { Text("Escribe para buscar o crear...") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Box {
-                        OutlinedButton(
-                            onClick = { folderDropdownExpanded = true; stopCountdown() },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp)
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                stopCountdown()
+                                showFolderPickerDialog = true
+                            }
+                            .testTag("add_bookmark_folder_selector_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("📁 $currentFolderName", maxLines = 1)
+                            Text(
+                                text = "📁 $currentFolderName",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowDown,
+                                contentDescription = "Seleccionar carpeta",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
+                    }
 
-                        DropdownMenu(
-                            expanded = folderDropdownExpanded,
-                            onDismissRequest = { folderDropdownExpanded = false },
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ) {
-                            val trimmedFilter = folderFilter.trim()
-                            if (trimmedFilter.isNotBlank() && allFolders.none { it.first.title.equals(trimmedFilter, ignoreCase = true) }) {
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            "➕ Crear carpeta \"$trimmedFilter\"",
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    },
-                                    onClick = {
-                                        isCreatingFolder = true
-                                        newFolderName = trimmedFilter
-                                        folderDropdownExpanded = false
-                                    }
-                                )
-                            }
-                            if (trimmedFilter.isBlank()) {
-                                DropdownMenuItem(
-                                    text = { Text("📁 [Inicio / Raíz]") },
-                                    onClick = {
-                                        selectedFolderId = null
-                                        folderDropdownExpanded = false
-                                    }
-                                )
-                            }
-                            filteredFolders.forEach { (f, depth) ->
-                                DropdownMenuItem(
-                                    text = { Text("${"— ".repeat(depth)}📁 ${f.title}") },
-                                    onClick = {
-                                        selectedFolderId = f.id
-                                        folderDropdownExpanded = false
-                                    }
-                                )
-                            }
-                        }
+                    if (showFolderPickerDialog) {
+                        SearchableFolderPickerDialog(
+                            allFolders = allFolders,
+                            selectedFolderId = selectedFolderId,
+                            onSelectFolder = { folderId ->
+                                selectedFolderId = folderId
+                                showFolderPickerDialog = false
+                            },
+                            onCreateNewFolder = { folderName ->
+                                isCreatingFolder = true
+                                newFolderName = folderName
+                                showFolderPickerDialog = false
+                            },
+                            onDismiss = { showFolderPickerDialog = false }
+                        )
                     }
                 }
+
+                // 6. Group SIXTH
+                OutlinedTextField(
+                    value = groupName,
+                    onValueChange = { groupName = it; stopCountdown() },
+                    label = { Text("Grupo de Enlaces (opcional)") },
+                    placeholder = { Text("Ej. Series (opcional)...") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submitSave() }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_bookmark_group_input")
+                        .then(fieldKeyModifier)
+                )
 
                 Spacer(modifier = Modifier.height(6.dp))
 
@@ -558,6 +687,304 @@ fun AddBookmarkDialog(
                             .testTag("add_bookmark_save_button")
                     ) {
                         Text(if (countdown > 0 && !userInteracted) "Guardar (${countdown}s)" else "Guardar")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchableFolderPickerDialog(
+    allFolders: List<Pair<BookmarkItem, Int>>,
+    selectedFolderId: String?,
+    onSelectFolder: (String?) -> Unit,
+    onCreateNewFolder: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    val searchFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(60)
+        try {
+            searchFocusRequester.requestFocus()
+        } catch (_: Throwable) {}
+    }
+
+    val trimmedQuery = searchQuery.trim()
+    val filteredFolders = remember(allFolders, trimmedQuery) {
+        if (trimmedQuery.isBlank()) {
+            allFolders
+        } else {
+            allFolders.filter { (folder, _) ->
+                NetscapeBookmarkParser.unescapeHtml(folder.title)
+                    .contains(trimmedQuery, ignoreCase = true) ||
+                    folder.title.contains(trimmedQuery, ignoreCase = true)
+            }
+        }
+    }
+    val showRootOption = remember(trimmedQuery) {
+        trimmedQuery.isBlank() ||
+            "inicio".contains(trimmedQuery, ignoreCase = true) ||
+            "raiz".contains(trimmedQuery, ignoreCase = true) ||
+            "raíz".contains(trimmedQuery, ignoreCase = true)
+    }
+    val canCreateFromQuery = remember(trimmedQuery, allFolders) {
+        trimmedQuery.isNotBlank() && allFolders.none { (folder, _) ->
+            NetscapeBookmarkParser.unescapeHtml(folder.title).equals(trimmedQuery, ignoreCase = true) ||
+                folder.title.equals(trimmedQuery, ignoreCase = true)
+        }
+    }
+
+    val confirmTopMatch = {
+        val firstMatch = filteredFolders.firstOrNull()
+        when {
+            firstMatch != null -> onSelectFolder(firstMatch.first.id)
+            showRootOption && trimmedQuery.isNotBlank() -> onSelectFolder(null)
+            canCreateFromQuery -> onCreateNewFolder(trimmedQuery)
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "📁 Seleccionar Carpeta",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Cerrar selector de carpeta"
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Buscar carpeta por nombre...") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "Buscar carpeta"
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Clear,
+                                    contentDescription = "Limpiar búsqueda"
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = { confirmTopMatch() },
+                        onDone = { confirmTopMatch() }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(searchFocusRequester)
+                        .testTag("add_bookmark_folder_search_input")
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown &&
+                                (ev.key == Key.Enter || ev.key == Key.NumPadEnter)
+                            ) {
+                                confirmTopMatch()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 340.dp)
+                        .testTag("add_bookmark_folder_list"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (canCreateFromQuery) {
+                        item(key = "create_new_folder") {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onCreateNewFolder(trimmedQuery) }
+                                    .testTag("add_bookmark_folder_create_item")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "Crear carpeta",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "Crear carpeta \"$trimmedQuery\"",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.5.sp,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (showRootOption) {
+                        item(key = "root_folder") {
+                            val isSelected = selectedFolderId == null
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSelectFolder(null) }
+                                    .testTag("add_bookmark_folder_root_item")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "📁 [Inicio / Raíz]",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = "Seleccionada",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    items(filteredFolders, key = { it.first.id }) { (folder, depth) ->
+                        val isSelected = selectedFolderId == folder.id
+                        val decodedTitle = NetscapeBookmarkParser.unescapeHtml(folder.title)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectFolder(folder.id) }
+                                .testTag("add_bookmark_folder_item_${folder.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "${"— ".repeat(depth)}📁 $decodedTitle",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSelected) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "Seleccionada",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (filteredFolders.isEmpty() && !showRootOption) {
+                        item(key = "empty_folders") {
+                            Text(
+                                text = "No se encontraron carpetas para \"$trimmedQuery\"",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 16.dp, horizontal = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("Cancelar")
                     }
                 }
             }
@@ -918,7 +1345,24 @@ fun SettingsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Configuración wdLinks", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Configuración wdLinks", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = com.example.BuildConfig.VERSION_NAME,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Default.Close, contentDescription = "Cerrar")
                     }

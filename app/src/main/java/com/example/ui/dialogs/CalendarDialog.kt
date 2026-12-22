@@ -121,7 +121,7 @@ fun CalendarDialog(
             }
         } else {
             bookmarks.forEach { b ->
-                val rawTs = if (b.dateAdded > 0L) b.dateAdded else (clicksData.dates[b.url] ?: 0L)
+                val rawTs = b.dateAdded
                 val ms = normalizeEpochMs(rawTs)
                 if (ms > 0L) {
                     val key = isoFormatter.format(Date(ms))

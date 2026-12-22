@@ -22,7 +22,7 @@ object ConfigJsonCodec {
     private val ALLOWED_CALENDAR_MODES = setOf("added", "clicks")
     private val ALLOWED_THEME_COLORS = setOf("blue", "teal", "green", "purple", "orange", "red", "graphite")
     private val ALLOWED_SORT_MODES = setOf(
-        "file", "stars", "clicks", "pinned_first", "recent", "recent_all", "oldest", "oldest_all", "az", "za"
+        "file", "stars", "clicks", "pinned_first", "recent", "recent_all", "oldest", "oldest_all", "az", "za", "relevance"
     )
 
     private val KNOWN_KEYS = setOf(
@@ -37,6 +37,7 @@ object ConfigJsonCodec {
         "openWithNewPipe",
         "clipboardMonitorEnabled",
         "sortMode",
+        "sortDirection",
         "viewMode",
         "openInPrivateMode",
         "pinnedFiles",
@@ -65,6 +66,7 @@ object ConfigJsonCodec {
         json.put("openWithNewPipe", config.openWithNewPipe)
         json.put("clipboardMonitorEnabled", config.clipboardMonitorEnabled)
         json.put("sortMode", config.sortMode)
+        json.put("sortDirection", config.sortDirection)
         json.put("viewMode", config.viewMode)
         json.put("openInPrivateMode", config.openInPrivateMode)
 
@@ -149,6 +151,11 @@ object ConfigJsonCodec {
                 return Result.failure(IllegalArgumentException("Valor incompatible para 'sortMode': '$sortMode'."))
             }
 
+            val sortDirection = readInt(json, "sortDirection", currentConfig.sortDirection, min = -1, max = 1)
+            if (sortDirection != 1 && sortDirection != -1) {
+                return Result.failure(IllegalArgumentException("Valor incompatible para 'sortDirection': debe ser 1 o -1."))
+            }
+
             val viewMode = readString(json, "viewMode", currentConfig.viewMode, allowBlank = false)
             if (!ALLOWED_VIEW_MODES.contains(viewMode)) {
                 return Result.failure(IllegalArgumentException("Valor incompatible para 'viewMode': '$viewMode'."))
@@ -190,6 +197,7 @@ object ConfigJsonCodec {
                 openWithNewPipe = openWithNewPipe,
                 clipboardMonitorEnabled = clipboardMonitorEnabled,
                 sortMode = sortMode,
+                sortDirection = sortDirection,
                 viewMode = viewMode,
                 openInPrivateMode = openInPrivateMode,
                 pinnedFiles = pinnedFiles,

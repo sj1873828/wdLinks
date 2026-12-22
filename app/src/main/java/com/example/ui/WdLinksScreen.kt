@@ -44,21 +44,25 @@ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -71,6 +75,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -83,6 +88,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -96,30 +102,48 @@ import com.example.ui.components.DomainsMainView
 import com.example.ui.components.FolderCard
 import com.example.ui.components.GroupCard
 import com.example.ui.components.SectionHeaderCard
+import com.example.ui.components.ScrollJumpButton
 import com.example.ui.components.SuggestionsMainView
 import com.example.ui.components.WdLinksBreadcrumbsBar
 import com.example.ui.components.WdLinksBulkBar
 import com.example.ui.components.WdLinksFloatingBottomBar
-import com.example.ui.components.WdLinksRecentFoldersBar
 import com.example.ui.components.WdLinksSearchBar
 import com.example.ui.components.WdLinksTopBar
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.example.ui.dialogs.AddBookmarkDialog
-import com.example.ui.dialogs.AnalyticsDialog
 import com.example.ui.dialogs.AppearanceDialog
+import com.example.ui.dialogs.BrokenLinksDialog
 import com.example.ui.dialogs.CalendarDialog
 import com.example.ui.dialogs.DeleteConfirmDialog
+import com.example.ui.dialogs.DuplicateConfirmDialog
 import com.example.ui.dialogs.EditItemDialog
 import com.example.ui.dialogs.EncryptionManagerDialog
 import com.example.ui.dialogs.ExtensionsDialog
 import com.example.ui.dialogs.FilesSelectorDialog
+import com.example.ui.dialogs.GroupBookmarksDialog
+import com.example.ui.dialogs.GroupManageDialog
 import com.example.ui.dialogs.GroupSelectedDialog
 import com.example.ui.dialogs.ImportLinksDialog
 import com.example.ui.dialogs.MoveSelectedDialog
 import com.example.ui.dialogs.NewFolderDialog
 import com.example.ui.dialogs.PasswordAuthDialog
 import com.example.ui.dialogs.QuickMoveDialog
+import com.example.ui.dialogs.ReadLaterDialog
 import com.example.ui.dialogs.ReaderOverlay
+import com.example.ui.dialogs.ReviewCollectionDialog
 import com.example.ui.dialogs.SettingsDialog
+import com.example.ui.dialogs.ShortcutsDialog
+import com.example.ui.dialogs.SuggestLinksDialog
+import com.example.ui.dialogs.TreeDialog
 import com.example.ui.dialogs.TreeFolderExplorerDialog
 import com.example.ui.theme.GreenAccent
 import com.example.ui.theme.RedAccent
@@ -141,17 +165,23 @@ private data class OverflowMenuAction(
 fun WdLinksScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
     val tree by viewModel.tree.collectAsState()
+    val treeIndex by viewModel.treeIndex.collectAsState()
     val displayItems by viewModel.displayItems.collectAsState()
     val viewLinksCount by viewModel.viewLinksCount.collectAsState()
+    val domainGroups by viewModel.domainGroups.collectAsState()
+    val folderSuggestions by viewModel.folderSuggestions.collectAsState()
     val clicksData by viewModel.clicksData.collectAsState()
-    val recentFolders by viewModel.recentFolders.collectAsState()
     val syncStatus by viewModel.syncStatus.collectAsState()
     val config by viewModel.config.collectAsState()
     val isSystemDark = androidx.compose.foundation.isSystemInDarkTheme()
     val isEffectiveDark = config.isDarkMode ?: isSystemDark
     val currentFolderId by viewModel.currentFolderId.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
+    val activeHighlightTerms by viewModel.activeHighlightTerms.collectAsState()
+    val recentSearches by viewModel.recentSearches.collectAsState()
+    val undoBarState by viewModel.undoBarState.collectAsState()
     val filterViewMode by viewModel.filterViewMode.collectAsState()
+    val selectedGroupName by viewModel.selectedGroupName.collectAsState()
     val selectedCalendarDate by viewModel.selectedCalendarDate.collectAsState()
     val isSelectionMode by viewModel.isSelectionMode.collectAsState()
     val selectedIds by viewModel.selectedIds.collectAsState()
@@ -160,6 +190,11 @@ fun WdLinksScreen(viewModel: MainViewModel) {
     val sharedUrlToPrompt by viewModel.sharedUrlToPrompt.collectAsState()
     val importProgress by viewModel.importProgress.collectAsState()
     val readerState by viewModel.readerState.collectAsState()
+    val readLaterItems by viewModel.readLaterItems.collectAsState()
+    val readLaterUrls by viewModel.readLaterUrls.collectAsState()
+    val favoriteUrls by viewModel.favoriteUrls.collectAsState()
+    val brokenLinksState by viewModel.brokenLinksState.collectAsState()
+    val isDiagnosticsEnabled by AppDiagnostics.isLoggingEnabled.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -173,6 +208,7 @@ fun WdLinksScreen(viewModel: MainViewModel) {
 
     // Search row visibility (SPA header search icon toggles this)
     var isSearchRowVisible by remember { mutableStateOf(false) }
+    var searchFocusTrigger by remember { mutableIntStateOf(0) }
     LaunchedEffect(searchQuery) {
         if (searchQuery.isNotBlank()) isSearchRowVisible = true
     }
@@ -198,7 +234,8 @@ fun WdLinksScreen(viewModel: MainViewModel) {
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showAppearanceDialog by remember { mutableStateOf(false) }
-    var showAnalyticsDialog by remember { mutableStateOf(false) }
+    var showReadLaterDialog by remember { mutableStateOf(false) }
+    var showBrokenLinksDialog by remember { mutableStateOf(false) }
     var showCalendarDialog by remember { mutableStateOf(false) }
     var showEncryptionDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
@@ -207,6 +244,26 @@ fun WdLinksScreen(viewModel: MainViewModel) {
     var extensionsLoading by remember { mutableStateOf(false) }
     var showFilesDialog by remember { mutableStateOf(false) }
     var serverFilesList by remember { mutableStateOf(listOf(config.activeFile, "bookmarks.html")) }
+    var showReviewDialog by remember { mutableStateOf(false) }
+    var showShortcutsDialog by remember { mutableStateOf(false) }
+    var showTreeDialog by remember { mutableStateOf(false) }
+    var managingGroupName by remember { mutableStateOf<String?>(null) }
+    var groupDialogTargets by remember { mutableStateOf<List<BookmarkItem>?>(null) }
+    var suggestDialogTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) } // kind, idOrName, displayName
+    var isFullscreen by remember { mutableStateOf(false) }
+    var pendingDuplicateAction by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
+
+    val toggleFullscreen: () -> Unit = {
+        val next = !isFullscreen
+        isFullscreen = next
+        val window = (context as? android.app.Activity)?.window
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (next) controller.hide(WindowInsetsCompat.Type.systemBars())
+            else controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
 
     var editingItem by remember { mutableStateOf<BookmarkItem?>(null) }
     var quickMoveItem by remember { mutableStateOf<BookmarkItem?>(null) }
@@ -219,12 +276,18 @@ fun WdLinksScreen(viewModel: MainViewModel) {
         if (!showTopMenuDropdown) menuFilterQuery = ""
     }
 
-    val allFoldersFlat = remember(tree) { viewModel.getAllFoldersFlat() }
-    val allFoldersWithPath = remember(tree) { viewModel.getAllFoldersWithPath() }
-    val allBookmarksFlat = remember(tree) { viewModel.flattenBookmarks() }
-    val allTagsList = remember(tree) { viewModel.getAllUniqueTags() }
+    val allFoldersFlat = treeIndex.allFoldersFlat
+    val allFoldersWithPath = treeIndex.allFoldersWithPath
+    val allBookmarksFlat = remember(treeIndex) { treeIndex.allBookmarks.map { it.item } }
+    val allTagsList = treeIndex.allUniqueTags
+    val pinnedCount = remember(treeIndex, clicksData) { treeIndex.countPinned(clicksData.pinned) }
+    val favoritesCount = remember(treeIndex, favoriteUrls) {
+        treeIndex.allBookmarks.count { favoriteUrls.contains(it.item.url) }
+    }
+    val groupsCount = treeIndex.groupsCount
 
     val canGoBack = currentFolderId != null ||
+        selectedGroupName != null ||
         searchQuery.isNotBlank() ||
         filterViewMode != FilterViewMode.NORMAL ||
         selectedCalendarDate != null
@@ -237,30 +300,35 @@ fun WdLinksScreen(viewModel: MainViewModel) {
         }
     }
 
-    val activeFolderName = remember(currentFolderId, allFoldersFlat) {
+    val activeFolderName = remember(currentFolderId, treeIndex) {
         if (currentFolderId == null) null
-        else allFoldersFlat.find { it.first.id == currentFolderId }?.first?.title ?: "Carpeta"
+        else treeIndex.folderById[currentFolderId]?.decodedTitle ?: "Carpeta"
     }
 
-    val brandTitle = remember(activeFolderName, filterViewMode, searchQuery, selectedCalendarDate) {
-        if (activeFolderName != null &&
-            filterViewMode == FilterViewMode.NORMAL &&
-            searchQuery.isBlank() &&
-            selectedCalendarDate == null
-        ) {
-            activeFolderName
-        } else {
-            "Links"
+    val brandTitle = remember(activeFolderName, selectedGroupName, filterViewMode, searchQuery, selectedCalendarDate) {
+        when {
+            !selectedGroupName.isNullOrBlank() && searchQuery.isBlank() && selectedCalendarDate == null -> selectedGroupName!!
+            activeFolderName != null &&
+                filterViewMode == FilterViewMode.NORMAL &&
+                searchQuery.isBlank() &&
+                selectedCalendarDate == null -> activeFolderName
+            else -> "Links"
         }
     }
 
-    val viewTitle = remember(currentFolderId, activeFolderName, filterViewMode, searchQuery, selectedCalendarDate, config.calendarMode) {
+    val viewTitle = remember(currentFolderId, activeFolderName, selectedGroupName, filterViewMode, searchQuery, selectedCalendarDate, config.calendarMode) {
         when {
             selectedCalendarDate != null -> {
-                val suffix = if (config.calendarMode == "clicks") " · Clics" else ""
-                "📅 ${selectedCalendarDate!!.second}$suffix"
+                val modeLabel = if (config.calendarMode == "clicks") "Clics" else "Agregados"
+                "📅 ${selectedCalendarDate!!.second} · $modeLabel"
             }
-            searchQuery.isNotBlank() -> "Búsqueda: \"$searchQuery\""
+            searchQuery.isNotBlank() -> when {
+                filterViewMode == FilterViewMode.FAVORITES -> "❤️ Favoritos · \"$searchQuery\""
+                !selectedGroupName.isNullOrBlank() -> "🗂️ $selectedGroupName · \"$searchQuery\""
+                else -> "Búsqueda: \"$searchQuery\""
+            }
+            !selectedGroupName.isNullOrBlank() -> "🗂️ $selectedGroupName"
+            filterViewMode == FilterViewMode.FAVORITES -> "❤️ Favoritos"
             filterViewMode == FilterViewMode.PINNED_ONLY -> "📌 Fijados"
             filterViewMode == FilterViewMode.FOLDERS_ONLY -> "📁 Carpetas"
             filterViewMode == FilterViewMode.GROUPS_ONLY -> "🗂️ Grupos de Enlaces"
@@ -268,7 +336,7 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             filterViewMode == FilterViewMode.DOMAINS -> "🌐 Dominios"
             filterViewMode == FilterViewMode.SUGGESTIONS -> "💡 Sugerencia Carpetas"
             activeFolderName != null -> "📁 $activeFolderName"
-            else -> "Inicio"
+            else -> "📁 Inicio"
         }
     }
 
@@ -276,26 +344,34 @@ fun WdLinksScreen(viewModel: MainViewModel) {
         AppDiagnostics.setActiveScreen(viewTitle)
     }
 
-    val currentSubfolders = remember(currentFolderId, tree, filterViewMode, searchQuery, selectedCalendarDate) {
+    val currentSubfolders = remember(currentFolderId, treeIndex, filterViewMode, searchQuery, selectedCalendarDate) {
         if (filterViewMode != FilterViewMode.NORMAL || searchQuery.isNotBlank() || selectedCalendarDate != null) {
             emptyList()
-        } else if (currentFolderId == null) {
-            tree.filter { it.isFolder }
         } else {
-            val f = allFoldersFlat.find { it.first.id == currentFolderId }?.first
-            f?.children?.filter { it.isFolder } ?: emptyList()
+            treeIndex.getDirectSubfolders(currentFolderId)
         }
     }
 
-    val placeholderModeText = remember(filterViewMode, currentFolderId) {
+    val placeholderModeText = remember(filterViewMode, selectedCalendarDate, config.sortMode) {
         when {
-            filterViewMode == FilterViewMode.FOLDERS_ONLY -> "(en Carpetas)"
-            filterViewMode == FilterViewMode.PINNED_ONLY -> "(en Fijados)"
-            filterViewMode == FilterViewMode.GROUPS_ONLY -> "(en Grupos)"
-            filterViewMode == FilterViewMode.DOMAINS -> "(en Dominios)"
-            filterViewMode == FilterViewMode.ALL_LINKS -> "(en Total Links)"
-            currentFolderId != null -> "(global)"
-            else -> ""
+            selectedCalendarDate != null -> "'${selectedCalendarDate!!.second}'"
+            filterViewMode == FilterViewMode.DOMAINS -> "'Dominios'"
+            filterViewMode == FilterViewMode.FOLDERS_ONLY -> "'Carpetas'"
+            filterViewMode == FilterViewMode.GROUPS_ONLY -> "'Grupos'"
+            filterViewMode == FilterViewMode.ALL_LINKS -> "'Todos'"
+            else -> when (config.sortMode) {
+                "relevance" -> "'Relevancia'"
+                "stars" -> "'Estrellas'"
+                "clicks" -> "'Más usados'"
+                "pinned_first" -> "'Fijados primero'"
+                "recent_all" -> "'Más recientes'"
+                "oldest_all" -> "'Más antiguos'"
+                "recent" -> "'Recientes'"
+                "oldest" -> "'Antiguos'"
+                "az" -> "'A-Z'"
+                "za" -> "'Z-A'"
+                else -> "'Archivo'"
+            }
         }
     }
 
@@ -326,9 +402,35 @@ fun WdLinksScreen(viewModel: MainViewModel) {
     val overflowActions = remember(
         config,
         isEffectiveDark,
-        isSelectionMode
+        isSelectionMode,
+        isFullscreen,
+        readLaterItems.size,
+        favoritesCount
     ) {
         listOf(
+            OverflowMenuAction("tree", "🌳 Árbol de carpetas y grupos", "arbol carpetas grupos explorar organizar") {
+                showTreeDialog = true
+            },
+            OverflowMenuAction(
+                id = "favorites",
+                label = "❤️ Favoritos",
+                keywords = "favoritos corazon destacados",
+                badgeText = if (favoritesCount > 0) favoritesCount.toString() else null,
+                badgeActive = favoritesCount > 0
+            ) {
+                viewModel.showFavoritesView()
+            },
+            OverflowMenuAction("calendar", "📅 Calendario", "calendario fecha dia agregados clics") {
+                showCalendarDialog = true
+            },
+            OverflowMenuAction("group_visible", "🗂️ Agrupar visibles", "agrupar visibles enlaces grupo") {
+                val visible = viewModel.getVisibleBookmarkItems()
+                if (visible.isEmpty()) {
+                    viewModel.showToast("No hay enlaces visibles para agrupar")
+                } else {
+                    groupDialogTargets = visible
+                }
+            },
             OverflowMenuAction("explorer", "📁 Explorador Carpetas", "explorador carpetas arbol") {
                 showFolderExplorerDialog = true
             },
@@ -358,11 +460,14 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             OverflowMenuAction("upload", "💾 Guardar en Servidor", "guardar subir servidor webdav") {
                 viewModel.uploadNow()
             },
-            OverflowMenuAction("sync", "🔄 Sincronizar Ahora", "sincronizar actualizar servidor") {
-                viewModel.syncNow()
+            OverflowMenuAction("force_reload", "⟳ Recargar desde servidor", "recargar forzar descargar servidor 304") {
+                viewModel.forceReloadFromServer()
             },
             OverflowMenuAction("darkmode", if (isEffectiveDark) "☀️ Modo Claro" else "🌙 Modo Oscuro", "modo claro oscuro tema") {
                 viewModel.updateConfig(config.copy(isDarkMode = !isEffectiveDark))
+            },
+            OverflowMenuAction("fullscreen", "🖥️ Pantalla Completa", "pantalla completa inmersivo", isChecked = isFullscreen) {
+                toggleFullscreen()
             },
             OverflowMenuAction("domains", "🌐 Todos los Dominios", "dominios sitios web") {
                 viewModel.openDomainsView()
@@ -370,14 +475,27 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             OverflowMenuAction("suggestions", "💡 Sugerencia Carpetas", "sugerencia carpetas organizar") {
                 viewModel.openSuggestionsView()
             },
-            OverflowMenuAction("clear_recent", "🗑️ Eliminar Recientes", "eliminar recientes historial") {
-                viewModel.clearRecentFolders()
+            OverflowMenuAction("review", "🧹 Revisar colección", "revisar coleccion duplicados sin uso vacias limpiar") {
+                showReviewDialog = true
             },
             OverflowMenuAction("newpipe", "📺 Reproducir con NewPipe", "newpipe youtube video", isChecked = config.openWithNewPipe) {
                 viewModel.updateConfig(config.copy(openWithNewPipe = !config.openWithNewPipe))
             },
             OverflowMenuAction("private", "🕵️ Navegación Privada", "privado incognito", isChecked = config.openInPrivateMode) {
                 viewModel.updateConfig(config.copy(openInPrivateMode = !config.openInPrivateMode))
+            },
+            OverflowMenuAction(
+                id = "read_later",
+                label = "🕐 Leer después",
+                keywords = "leer despues tarde read later pendiente",
+                badgeText = if (readLaterItems.isNotEmpty()) readLaterItems.size.toString() else null,
+                badgeActive = readLaterItems.isNotEmpty()
+            ) {
+                showReadLaterDialog = true
+            },
+            OverflowMenuAction("broken_links", "🔗 Comprobar enlaces rotos", "enlaces rotos links caidos 404 verificar") {
+                viewModel.startBrokenLinksCheck()
+                showBrokenLinksDialog = true
             },
             OverflowMenuAction("yt_group", "🎬 Agrupar Vídeos YouTube", "agrupar youtube videos") {
                 viewModel.groupYouTubeVideos()
@@ -387,6 +505,16 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             },
             OverflowMenuAction("export", "📤 Exportar Links HTML", "exportar netscape html compartir") {
                 exportHtmlBookmarks(context, viewModel.buildExportHtmlContent(false), config.activeFile)
+            },
+            OverflowMenuAction("export_sqlite", "🗄️ Exportar .sqlite", "exportar sqlite base de datos db backup") {
+                scope.launch {
+                    val res = viewModel.exportSqliteDatabaseFile()
+                    if (res.isSuccess) {
+                        shareSqliteFile(context, res.getOrThrow())
+                    } else {
+                        viewModel.showToast("Error exportando SQLite: ${res.exceptionOrNull()?.message}")
+                    }
+                }
             },
             OverflowMenuAction("extensions", "🧩 Extensiones (*_EXT.html)", "extensiones ext html") {
                 showExtensionsDialog = true
@@ -405,6 +533,9 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             ) {
                 viewModel.updateConfig(config.copy(clipboardMonitorEnabled = !config.clipboardMonitorEnabled))
             },
+            OverflowMenuAction("shortcuts", "⌨️ Atajos de Teclado", "atajos teclado shortcuts ayuda") {
+                showShortcutsDialog = true
+            },
             OverflowMenuAction("appearance", "🎨 Apariencia (Texto, Iconos, Colores)", "apariencia fuente texto iconos colores amoled") {
                 showAppearanceDialog = true
             },
@@ -422,14 +553,19 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                     WdLinksTopBar(
                         brandTitle = brandTitle,
                         viewLinksCount = viewLinksCount,
-                        syncStatus = syncStatus,
+                        favoriteCount = favoritesCount,
+                        isFavoritesActive = filterViewMode == FilterViewMode.FAVORITES,
+                        readLaterCount = readLaterItems.size,
                         isSearchRowVisible = isSearchRowVisible,
                         onTitleClick = { viewModel.clearFiltersAndShowAll() },
                         onTotalLinksClick = { viewModel.showAllTotalLinks() },
-                        onToggleSearchClick = { isSearchRowVisible = !isSearchRowVisible },
-                        onAnalyticsClick = { showAnalyticsDialog = true },
-                        onCalendarClick = { showCalendarDialog = true },
-                        onSyncClick = { viewModel.syncNow() },
+                        onToggleSearchClick = {
+                            val next = !isSearchRowVisible
+                            isSearchRowVisible = next
+                            if (next) searchFocusTrigger++
+                        },
+                        onFavoritesClick = { viewModel.showFavoritesView() },
+                        onReadLaterClick = { showReadLaterDialog = true },
                         onMenuClick = { showTopMenuDropdown = true },
                         allFoldersWithPath = allFoldersWithPath,
                         onFolderSelect = { viewModel.enterFolder(it) }
@@ -449,6 +585,91 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                                 .widthIn(min = 270.dp, max = 330.dp)
                                 .heightIn(max = 520.dp)
                         ) {
+                            // First option in settings menu: Sincronizar (with live status indicator)
+                            val syncDotColor = when (syncStatus.status) {
+                                SyncStateStatus.SUCCESS -> GreenAccent
+                                SyncStateStatus.SYNCING -> Color(0xFFFF9500)
+                                SyncStateStatus.ERROR -> MaterialTheme.colorScheme.error
+                                SyncStateStatus.OFFLINE -> Color.Gray
+                                SyncStateStatus.IDLE -> GreenAccent
+                            }
+                            DropdownMenuItem(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("menu_sync_btn"),
+                                leadingIcon = {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        if (syncStatus.status == SyncStateStatus.SYNCING) {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(18.dp),
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Sync,
+                                                contentDescription = "Sincronizar",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .size(8.dp)
+                                                .background(syncDotColor, CircleShape)
+                                                .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                                        )
+                                    }
+                                },
+                                text = {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (syncStatus.status == SyncStateStatus.SYNCING) {
+                                                "Sincronizando..."
+                                            } else {
+                                                "Sincronizar ahora"
+                                            },
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        val statusLabel = when (syncStatus.status) {
+                                            SyncStateStatus.ERROR -> "Error"
+                                            SyncStateStatus.OFFLINE -> "Sin red"
+                                            else -> null
+                                        }
+                                        if (statusLabel != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = syncDotColor.copy(alpha = 0.16f)
+                                            ) {
+                                                Text(
+                                                    text = statusLabel,
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = syncDotColor,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    showTopMenuDropdown = false
+                                    viewModel.syncNow()
+                                }
+                            )
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                             // Menu Search Box matching SPA #menuSearchInput
                             Box(
                                 modifier = Modifier
@@ -606,6 +827,80 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                                     }
                                 )
                             }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(top = 4.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "wdLinks",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = com.example.BuildConfig.VERSION_NAME,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Non-blocking incremental sync progress bar
+                if (syncStatus.status == SyncStateStatus.SYNCING) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = syncStatus.phase.ifBlank { syncStatus.message.ifBlank { "Sincronizando..." } },
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                                if (syncStatus.totalItems > 0) {
+                                    Text(
+                                        text = "${syncStatus.processedItems}/${syncStatus.totalItems}",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(3.dp))
+                            if (syncStatus.totalItems > 0) {
+                                val pct = (syncStatus.processedItems.toFloat() / syncStatus.totalItems.toFloat()).coerceIn(0f, 1f)
+                                LinearProgressIndicator(
+                                    progress = { pct },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -645,6 +940,59 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                     .navigationBarsPadding(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                AnimatedVisibility(
+                    visible = undoBarState != null,
+                    enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                    exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+                ) {
+                    undoBarState?.let { uState ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.inverseSurface,
+                            shadowElevation = 8.dp,
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                                .fillMaxWidth()
+                                .widthIn(max = 520.dp)
+                                .testTag("undo_delete_bar")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                val textLabel = if (uState.pendingCount > 1) {
+                                    "${uState.label} (${uState.pendingCount} por deshacer)"
+                                } else {
+                                    uState.label
+                                }
+                                Text(
+                                    text = textLabel,
+                                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp)
+                                )
+                                Button(
+                                    onClick = { viewModel.undoLastDelete() },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("undo_delete_btn")
+                                ) {
+                                    Text("Deshacer", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (isSelectionMode) {
                     AnimatedVisibility(
                         visible = true,
@@ -653,11 +1001,19 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                     ) {
                         WdLinksBulkBar(
                             selectedCount = selectedIds.size,
+                            onSelectVisibleClick = { viewModel.selectVisibleBookmarks() },
                             onPositionClick = {
                                 val firstId = selectedIds.firstOrNull()
                                 movingPositionItemId = firstId ?: "bulk"
                             },
-                            onGroupClick = { showGroupSelectedDialog = true },
+                            onGroupClick = {
+                                val selectedItems = allBookmarksFlat.filter { selectedIds.contains(it.id) }
+                                if (selectedItems.isNotEmpty()) {
+                                    groupDialogTargets = selectedItems
+                                } else {
+                                    showGroupSelectedDialog = true
+                                }
+                            },
                             onMoveClick = { showMoveSelectedDialog = true },
                             onPinClick = { viewModel.bulkPinSelected() },
                             onExportClick = {
@@ -672,14 +1028,8 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                 WdLinksFloatingBottomBar(
                     currentFilterMode = filterViewMode,
                     foldersCount = allFoldersFlat.size,
-                    pinnedCount = remember(allBookmarksFlat, clicksData) {
-                        allBookmarksFlat.count { clicksData.pinned.contains(it.url) }
-                    },
-                    groupsCount = remember(allBookmarksFlat) {
-                        allBookmarksFlat.mapNotNull {
-                            if (it.title.contains("::")) it.title.split("::").first().trim() else null
-                        }.distinct().size
-                    },
+                    pinnedCount = pinnedCount,
+                    groupsCount = groupsCount,
                     onAllClick = { viewModel.showAllTotalLinks() },
                     onFoldersClick = { viewModel.openFoldersOnlyView() },
                     onAddClick = openAddFromCurrentQuery,
@@ -689,11 +1039,169 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             }
         }
     ) { innerPadding ->
+        val listState = rememberLazyListState()
+        val gridState = rememberLazyGridState()
+        val staggeredState = rememberLazyStaggeredGridState()
+        var kbFocusedKey by remember { mutableStateOf<String?>(null) }
+        var pendingFilterScrollReset by remember { mutableStateOf(false) }
+
+        LaunchedEffect(searchQuery, currentFolderId, filterViewMode, selectedCalendarDate, config.sortMode, config.sortDirection) {
+            pendingFilterScrollReset = true
+            try { listState.scrollToItem(0) } catch (_: Throwable) {}
+            try { gridState.scrollToItem(0) } catch (_: Throwable) {}
+            try { staggeredState.scrollToItem(0) } catch (_: Throwable) {}
+            delay(220)
+            pendingFilterScrollReset = false
+        }
+
+        LaunchedEffect(displayItems) {
+            if (pendingFilterScrollReset) {
+                try { listState.scrollToItem(0) } catch (_: Throwable) {}
+                try { gridState.scrollToItem(0) } catch (_: Throwable) {}
+                try { staggeredState.scrollToItem(0) } catch (_: Throwable) {}
+                kbFocusedKey = if (searchQuery.isNotBlank()) {
+                    displayItems.firstOrNull { it !is DisplayItem.SectionHeader }?.let { displayItemKey(it) }
+                } else {
+                    null
+                }
+            } else if (kbFocusedKey != null && displayItems.none { displayItemKey(it) == kbFocusedKey }) {
+                kbFocusedKey = if (searchQuery.isNotBlank()) {
+                    displayItems.firstOrNull { it !is DisplayItem.SectionHeader }?.let { displayItemKey(it) }
+                } else {
+                    null
+                }
+            }
+        }
+
+        val activateDisplayItem: (DisplayItem) -> Unit = { item ->
+            when (item) {
+                is DisplayItem.Bookmark -> {
+                    viewModel.recordClick(item.item.url)
+                    openUrlSafely(context, item.item.url, config.openWithNewPipe, config.openInPrivateMode)
+                }
+                is DisplayItem.Folder -> viewModel.enterFolder(item.item.id)
+                is DisplayItem.Group -> viewModel.enterGroup(item.group.title)
+                is DisplayItem.SectionHeader -> Unit
+            }
+        }
+
+        val jumpToEdge: (Boolean) -> Unit = { toFirst ->
+            val targetIdx = if (toFirst) {
+                displayItems.indexOfFirst { it !is DisplayItem.SectionHeader }
+            } else {
+                displayItems.indexOfLast { it !is DisplayItem.SectionHeader }
+            }
+            if (targetIdx >= 0) {
+                kbFocusedKey = displayItemKey(displayItems[targetIdx])
+                scope.launch {
+                    val scrollTarget = if (toFirst) 0 else (displayItems.size - 1).coerceAtLeast(0)
+                    when {
+                        config.viewMode == "moodboard" -> staggeredState.animateScrollToItem(scrollTarget)
+                        config.viewMode == "articles" -> {
+                            // Tablet uses gridState, handheld uses listState
+                            try {
+                                gridState.animateScrollToItem(scrollTarget)
+                            } catch (_: Throwable) {}
+                            try {
+                                listState.animateScrollToItem(scrollTarget)
+                            } catch (_: Throwable) {}
+                        }
+                        else -> listState.animateScrollToItem(scrollTarget)
+                    }
+                }
+            }
+        }
+
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
+                .onPreviewKeyEvent { keyEvent ->
+                    if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    if (keyEvent.isCtrlPressed && keyEvent.key == Key.F) {
+                        isSearchRowVisible = true
+                        searchFocusTrigger++
+                        return@onPreviewKeyEvent true
+                    }
+                    if (keyEvent.isCtrlPressed && keyEvent.key == Key.S) {
+                        viewModel.uploadNow()
+                        return@onPreviewKeyEvent true
+                    }
+                    if (keyEvent.isCtrlPressed && keyEvent.key == Key.N) {
+                        showNewFolderDialog = true
+                        return@onPreviewKeyEvent true
+                    }
+                    if (keyEvent.isAltPressed && keyEvent.key == Key.H) {
+                        showShortcutsDialog = true
+                        return@onPreviewKeyEvent true
+                    }
+                    if (keyEvent.isCtrlPressed && keyEvent.key == Key.E) {
+                        val focused = kbFocusedKey?.let { key ->
+                            displayItems.firstOrNull { displayItemKey(it) == key }
+                        }
+                        when (focused) {
+                            is DisplayItem.Bookmark -> { editingItem = focused.item; return@onPreviewKeyEvent true }
+                            is DisplayItem.Folder -> { editingItem = focused.item; return@onPreviewKeyEvent true }
+                            else -> Unit
+                        }
+                    }
+                    if (keyEvent.key == Key.Plus || (keyEvent.key == Key.Equals && !isSearchRowVisible)) {
+                        openAddFromCurrentQuery()
+                        return@onPreviewKeyEvent true
+                    }
+                    val navigableIndices = displayItems.mapIndexedNotNull { i, item ->
+                        if (item !is DisplayItem.SectionHeader) i else null
+                    }
+                    if (keyEvent.key == Key.Escape) {
+                        return@onPreviewKeyEvent when {
+                            searchQuery.isNotBlank() -> { viewModel.setSearchQuery(""); true }
+                            kbFocusedKey != null -> { kbFocusedKey = null; true }
+                            canGoBack -> { viewModel.navigateUp(); true }
+                            else -> false
+                        }
+                    }
+                    if (navigableIndices.isEmpty()) return@onPreviewKeyEvent false
+
+                    when (keyEvent.key) {
+                        Key.DirectionDown -> {
+                            val currentNavPos = navigableIndices.indexOfFirst { displayItemKey(displayItems[it]) == kbFocusedKey }
+                            val nextNavPos = if (currentNavPos < 0) 0 else (currentNavPos + 1).coerceAtMost(navigableIndices.lastIndex)
+                            val targetIdx = navigableIndices[nextNavPos]
+                            kbFocusedKey = displayItemKey(displayItems[targetIdx])
+                            scope.launch {
+                                when {
+                                    config.viewMode == "moodboard" -> staggeredState.animateScrollToItem(targetIdx)
+                                    else -> listState.animateScrollToItem(targetIdx)
+                                }
+                            }
+                            true
+                        }
+                        Key.DirectionUp -> {
+                            val currentNavPos = navigableIndices.indexOfFirst { displayItemKey(displayItems[it]) == kbFocusedKey }
+                            val prevNavPos = if (currentNavPos <= 0) 0 else currentNavPos - 1
+                            val targetIdx = navigableIndices[prevNavPos]
+                            kbFocusedKey = displayItemKey(displayItems[targetIdx])
+                            scope.launch {
+                                when {
+                                    config.viewMode == "moodboard" -> staggeredState.animateScrollToItem(targetIdx)
+                                    else -> listState.animateScrollToItem(targetIdx)
+                                }
+                            }
+                            true
+                        }
+                        Key.Enter, Key.NumPadEnter -> {
+                            val focusedItem = kbFocusedKey?.let { key ->
+                                displayItems.firstOrNull { displayItemKey(it) == key }
+                            }
+                            if (focusedItem != null) {
+                                activateDisplayItem(focusedItem)
+                                true
+                            } else false
+                        }
+                        else -> false
+                    }
+                }
         ) {
             val isTabletOrLandscape = maxWidth >= 600.dp
             val isMoodboard = config.viewMode == "moodboard"
@@ -705,31 +1213,35 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                     .widthIn(max = if (isMoodboard) 1200.dp else 740.dp)
                     .align(Alignment.TopCenter)
             ) {
-                // Collapsible SPA search + sort row
+                val searchSuggestions = remember(searchQuery, treeIndex, recentSearches, isSearchRowVisible) {
+                    if (isSearchRowVisible) viewModel.buildSearchSuggestions(searchQuery) else emptyList()
+                }
+
+                // Collapsible SPA search + sort row with autocomplete
                 WdLinksSearchBar(
                     visible = isSearchRowVisible,
+                    focusTrigger = searchFocusTrigger,
                     query = searchQuery,
                     placeholderModeText = placeholderModeText,
+                    suggestions = searchSuggestions,
+                    onSuggestionClick = { suggestion ->
+                        viewModel.setSearchQuery(suggestion.insertText)
+                        if (suggestion.isRecent) {
+                            viewModel.recordRecentSearch(suggestion.insertText)
+                        }
+                    },
                     onQueryChange = { viewModel.setSearchQuery(it) },
                     sortMode = config.sortMode,
+                    sortDirection = config.sortDirection,
                     onSortModeChange = { viewModel.setSortMode(it) },
+                    onSortDirectionChange = { viewModel.setSortDirection(it) },
                     onSearchSubmit = {
                         val queryTrim = searchQuery.trim()
-                        val firstNavigable = displayItems.firstOrNull { it !is DisplayItem.SectionHeader }
+                        if (queryTrim.length >= 2) viewModel.recordRecentSearch(queryTrim)
+                        val immediateItems = viewModel.resolveDisplayItemsImmediate(searchQuery)
+                        val firstNavigable = immediateItems.firstOrNull { it !is DisplayItem.SectionHeader }
                         if (firstNavigable != null) {
-                            when (firstNavigable) {
-                                is DisplayItem.Bookmark -> {
-                                    viewModel.recordClick(firstNavigable.item.url)
-                                    openUrlSafely(context, firstNavigable.item.url, config.openWithNewPipe, config.openInPrivateMode)
-                                }
-                                is DisplayItem.Folder -> {
-                                    viewModel.enterFolder(firstNavigable.item.id)
-                                }
-                                is DisplayItem.Group -> {
-                                    viewModel.setSearchQuery(firstNavigable.group.title)
-                                }
-                                is DisplayItem.SectionHeader -> Unit
-                            }
+                            activateDisplayItem(firstNavigable)
                         } else if (queryTrim.isNotEmpty()) {
                             val urlPattern = "(?i)https?://[\\w\\d:#@%/;\$()~_?\\+-=\\\\\\.&]+".toRegex()
                             val match = urlPattern.find(queryTrim)
@@ -753,26 +1265,47 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                     }
                 )
 
-                // Breadcrumbs & Subfolders bar
+                val breadcrumbChain = remember(
+                    currentFolderId,
+                    treeIndex,
+                    filterViewMode,
+                    searchQuery,
+                    selectedCalendarDate
+                ) {
+                    if (currentFolderId != null &&
+                        filterViewMode == FilterViewMode.NORMAL &&
+                        searchQuery.isBlank() &&
+                        selectedCalendarDate == null
+                    ) {
+                        viewModel.getBreadcrumbChain(currentFolderId)
+                    } else {
+                        emptyList()
+                    }
+                }
+
+                val isRootDefaultView = currentFolderId == null &&
+                    selectedGroupName == null &&
+                    filterViewMode == FilterViewMode.NORMAL &&
+                    searchQuery.isBlank() &&
+                    selectedCalendarDate == null
+
+                // Breadcrumbs & Subfolders bar (hides root breadcrumb title like SPA so subfolder chips fill the row)
                 WdLinksBreadcrumbsBar(
                     viewTitle = viewTitle,
+                    showViewTitle = !isRootDefaultView,
                     canGoBack = canGoBack,
                     onBackClick = { viewModel.navigateUp() },
+                    breadcrumbChain = breadcrumbChain,
+                    onBreadcrumbClick = { viewModel.enterFolder(it) },
                     subfolders = currentSubfolders,
                     onSubfolderClick = { viewModel.enterFolder(it) }
-                )
-
-                // Recent Folders row
-                WdLinksRecentFoldersBar(
-                    recentFolders = recentFolders,
-                    onFolderClick = { viewModel.enterFolder(it) }
                 )
 
                 // Body content: Domains View, Suggestions View, Empty State, Moodboard, Tablet Grid, or List
                 when (filterViewMode) {
                     FilterViewMode.DOMAINS -> {
                         DomainsMainView(
-                            domains = remember(tree, clicksData) { viewModel.getDomainGroups() },
+                            domains = domainGroups,
                             searchQuery = searchQuery,
                             clicksMap = clicksData.clicks,
                             onOpenUrl = { url ->
@@ -788,7 +1321,7 @@ fun WdLinksScreen(viewModel: MainViewModel) {
 
                     FilterViewMode.SUGGESTIONS -> {
                         SuggestionsMainView(
-                            suggestions = remember(tree) { viewModel.getFolderSuggestions() },
+                            suggestions = folderSuggestions,
                             onApplyGroup = { grp ->
                                 viewModel.applySuggestionsBatch(listOf(grp), exitAfter = false)
                             },
@@ -800,11 +1333,8 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                     }
 
                     else -> {
-                        val listState = rememberLazyListState()
-                        val gridState = rememberLazyGridState()
-                        val staggeredState = rememberLazyStaggeredGridState()
-
-                        LaunchedEffect(listState.isScrollInProgress) {
+                        LaunchedEffect(listState.isScrollInProgress, isDiagnosticsEnabled) {
+                            if (!isDiagnosticsEnabled) return@LaunchedEffect
                             if (listState.isScrollInProgress) {
                                 AppDiagnostics.log("UI_SCROLL", "Inicio de scroll en LazyColumn [Pantalla: $viewTitle, Elementos: ${displayItems.size}]")
                                 val scrollStart = System.currentTimeMillis()
@@ -820,7 +1350,8 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                             }
                         }
 
-                        LaunchedEffect(staggeredState.isScrollInProgress) {
+                        LaunchedEffect(staggeredState.isScrollInProgress, isDiagnosticsEnabled) {
+                            if (!isDiagnosticsEnabled) return@LaunchedEffect
                             if (staggeredState.isScrollInProgress) {
                                 AppDiagnostics.log("UI_SCROLL", "Inicio de scroll en Moodboard [Pantalla: $viewTitle, Elementos: ${displayItems.size}]")
                                 val scrollStart = System.currentTimeMillis()
@@ -876,15 +1407,23 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                                         viewModel = viewModel,
                                         isSelectionMode = isSelectionMode,
                                         selectedIds = selectedIds,
+                                        isKeyboardFocused = (kbFocusedKey != null && kbFocusedKey == displayItemKey(displayItem)),
                                         clicksData = clicksData,
+                                        favoriteUrls = favoriteUrls,
+                                        readLaterUrls = readLaterUrls,
                                         viewMode = config.viewMode,
                                         openWithNewPipe = config.openWithNewPipe,
                                         openInPrivateMode = config.openInPrivateMode,
                                         context = context,
                                         onEdit = { editingItem = it },
                                         onQuickMove = { quickMoveItem = it },
+                                        onQuickGroup = { groupDialogTargets = listOf(it) },
+                                        onSuggestFolder = { f -> suggestDialogTarget = Triple("folder", f.id, f.title) },
+                                        onSuggestGroup = { g -> suggestDialogTarget = Triple("group", g.title, g.title) },
+                                        onManageGroup = { g -> managingGroupName = g.title },
                                         onRequestDeleteFolder = { deletingFolderCandidate = it },
-                                        onMovePosition = { movingPositionItemId = it }
+                                        onMovePosition = { movingPositionItemId = it },
+                                        highlightTerms = activeHighlightTerms
                                     )
                                 }
                             }
@@ -914,15 +1453,23 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                                         viewModel = viewModel,
                                         isSelectionMode = isSelectionMode,
                                         selectedIds = selectedIds,
+                                        isKeyboardFocused = (kbFocusedKey != null && kbFocusedKey == displayItemKey(displayItem)),
                                         clicksData = clicksData,
+                                        favoriteUrls = favoriteUrls,
+                                        readLaterUrls = readLaterUrls,
                                         viewMode = config.viewMode,
                                         openWithNewPipe = config.openWithNewPipe,
                                         openInPrivateMode = config.openInPrivateMode,
                                         context = context,
                                         onEdit = { editingItem = it },
                                         onQuickMove = { quickMoveItem = it },
+                                        onQuickGroup = { groupDialogTargets = listOf(it) },
+                                        onSuggestFolder = { f -> suggestDialogTarget = Triple("folder", f.id, f.title) },
+                                        onSuggestGroup = { g -> suggestDialogTarget = Triple("group", g.title, g.title) },
+                                        onManageGroup = { g -> managingGroupName = g.title },
                                         onRequestDeleteFolder = { deletingFolderCandidate = it },
-                                        onMovePosition = { movingPositionItemId = it }
+                                        onMovePosition = { movingPositionItemId = it },
+                                        highlightTerms = activeHighlightTerms
                                     )
                                 }
                             }
@@ -946,21 +1493,49 @@ fun WdLinksScreen(viewModel: MainViewModel) {
                                         viewModel = viewModel,
                                         isSelectionMode = isSelectionMode,
                                         selectedIds = selectedIds,
+                                        isKeyboardFocused = (kbFocusedKey != null && kbFocusedKey == displayItemKey(displayItem)),
                                         clicksData = clicksData,
+                                        favoriteUrls = favoriteUrls,
+                                        readLaterUrls = readLaterUrls,
                                         viewMode = config.viewMode,
                                         openWithNewPipe = config.openWithNewPipe,
                                         openInPrivateMode = config.openInPrivateMode,
                                         context = context,
                                         onEdit = { editingItem = it },
                                         onQuickMove = { quickMoveItem = it },
+                                        onQuickGroup = { groupDialogTargets = listOf(it) },
+                                        onSuggestFolder = { f -> suggestDialogTarget = Triple("folder", f.id, f.title) },
+                                        onSuggestGroup = { g -> suggestDialogTarget = Triple("group", g.title, g.title) },
+                                        onManageGroup = { g -> managingGroupName = g.title },
                                         onRequestDeleteFolder = { deletingFolderCandidate = it },
-                                        onMovePosition = { movingPositionItemId = it }
+                                        onMovePosition = { movingPositionItemId = it },
+                                        highlightTerms = activeHighlightTerms
                                     )
                                 }
                             }
                         }
                     }
                 }
+            }
+
+            if (filterViewMode != FilterViewMode.DOMAINS &&
+                filterViewMode != FilterViewMode.SUGGESTIONS &&
+                displayItems.isNotEmpty()
+            ) {
+                ScrollJumpButton(
+                    isUp = true,
+                    onClick = { jumpToEdge(true) },
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 10.dp, bottom = 10.dp)
+                )
+                ScrollJumpButton(
+                    isUp = false,
+                    onClick = { jumpToEdge(false) },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 10.dp, bottom = 10.dp)
+                )
             }
         }
     }
@@ -975,12 +1550,20 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             currentFolderId = currentFolderId,
             metadataFetcher = viewModel.metadataFetcher,
             onDismiss = { showAddDialog = false },
-            onConfirm = { title, url, folderId, newFolderName, group, tag, rating ->
+            onConfirm = { title, url, folderId, newFolderName, group, tag, rating, isFavorite, isReadLater ->
+                val doSave = {
+                    addInitialUrl = ""
+                    addInitialTitle = ""
+                    viewModel.setSearchQuery("")
+                    viewModel.addBookmark(title, url, folderId, group, tag, newFolderName, rating, isFavorite, isReadLater)
+                }
                 showAddDialog = false
-                addInitialUrl = ""
-                addInitialTitle = ""
-                viewModel.setSearchQuery("")
-                viewModel.addBookmark(title, url, folderId, group, tag, newFolderName, rating)
+                val dup = viewModel.findDuplicateBookmark(url, excludeId = null)
+                if (dup != null) {
+                    pendingDuplicateAction = Triple(dup.first.title, dup.second, doSave)
+                } else {
+                    doSave()
+                }
             }
         )
     }
@@ -1005,10 +1588,125 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             initialRating = clicksData.ratings[item.url] ?: 0,
             onDismiss = { editingItem = null },
             onConfirm = { t, u, r, pId, rawTags ->
-                viewModel.updateItem(item.id, item.isFolder, t, u, r, pId, rawTags)
+                val doUpdate = {
+                    viewModel.updateItem(item.id, item.isFolder, t, u, r, pId, rawTags)
+                }
                 editingItem = null
+                val dup = if (!item.isFolder) viewModel.findDuplicateBookmark(u, excludeId = item.id) else null
+                if (dup != null) {
+                    pendingDuplicateAction = Triple(dup.first.title, dup.second, doUpdate)
+                } else {
+                    doUpdate()
+                }
             }
         )
+    }
+
+    pendingDuplicateAction?.let { (dupTitle, dupPath, action) ->
+        DuplicateConfirmDialog(
+            existingTitle = dupTitle,
+            existingFolderPath = dupPath,
+            onConfirmSaveAnyway = {
+                pendingDuplicateAction = null
+                action()
+            },
+            onDismiss = { pendingDuplicateAction = null }
+        )
+    }
+
+    if (showReviewDialog) {
+        val reviewData = remember(treeIndex, clicksData, readLaterItems) {
+            viewModel.buildReviewCollectionData()
+        }
+        ReviewCollectionDialog(
+            data = reviewData,
+            onOpenFolder = { folderId ->
+                showReviewDialog = false
+                if (!folderId.isNullOrBlank()) viewModel.enterFolder(folderId)
+                else viewModel.clearFiltersAndShowAll()
+            },
+            onDeleteEntry = { id, isFolder ->
+                viewModel.deleteItem(id, isFolder)
+            },
+            onRemoveFavorite = { url ->
+                viewModel.toggleFavorite(url, forceState = false)
+            },
+            onRemoveReadLater = { url ->
+                viewModel.markReadLaterDone(url)
+            },
+            onDismiss = { showReviewDialog = false }
+        )
+    }
+
+    if (showTreeDialog) {
+        val folderNodes = remember(tree, treeIndex) { viewModel.buildFolderTreeNodes() }
+        val groupSummaries = remember(treeIndex) { viewModel.getAllGroupSummaries() }
+        TreeDialog(
+            folders = folderNodes,
+            groups = groupSummaries,
+            onFolderSelect = { viewModel.enterFolder(it) },
+            onGroupSelect = { viewModel.enterGroup(it) },
+            onManageGroup = { managingGroupName = it },
+            onDismiss = { showTreeDialog = false }
+        )
+    }
+
+    managingGroupName?.let { gName ->
+        val groupSummaries = remember(treeIndex) { viewModel.getAllGroupSummaries() }
+        GroupManageDialog(
+            groupName = gName,
+            allGroups = groupSummaries,
+            onRenameOrMerge = { oldName, newName ->
+                viewModel.renameOrMergeGroup(oldName, newName)
+            },
+            onUngroupAll = { oldName ->
+                viewModel.renameOrMergeGroup(oldName, "")
+            },
+            onDismiss = { managingGroupName = null }
+        )
+    }
+
+    groupDialogTargets?.let { targets ->
+        val excludeIds = remember(targets) { targets.map { it.id }.toSet() }
+        val suggestions = remember(targets, treeIndex, searchQuery, currentFolderId) {
+            viewModel.buildGroupSuggestions(targets)
+        }
+        val groupSummaries = remember(treeIndex) { viewModel.getAllGroupSummaries() }
+        val extraCandidates = remember(treeIndex, excludeIds) {
+            viewModel.getGroupLinkCandidates(excludeIds)
+        }
+        GroupBookmarksDialog(
+            targetBookmarks = targets,
+            suggestions = suggestions,
+            existingGroups = groupSummaries,
+            extraCandidates = extraCandidates,
+            onConfirmApply = { ids, groupName, moveFolderId, shouldMove, isNewGroup ->
+                viewModel.applyGroupToBookmarks(ids, groupName, moveFolderId, shouldMove)
+                if (isNewGroup && groupName.isNotBlank()) {
+                    suggestDialogTarget = Triple("group", groupName, groupName)
+                }
+            },
+            onDismiss = { groupDialogTargets = null }
+        )
+    }
+
+    suggestDialogTarget?.let { (kind, idOrName, displayName) ->
+        val candidates = remember(kind, idOrName, displayName, treeIndex) {
+            viewModel.findSuggestCandidates(kind, idOrName, displayName)
+        }
+        SuggestLinksDialog(
+            targetKind = kind,
+            targetDisplayName = displayName,
+            candidates = candidates,
+            onApply = { chosenIds ->
+                viewModel.applySuggestCandidates(kind, idOrName, displayName, chosenIds)
+            },
+            onDismiss = { suggestDialogTarget = null }
+        )
+    }
+
+    if (showShortcutsDialog) {
+        ShortcutsDialog(onDismiss = { showShortcutsDialog = false })
     }
 
     quickMoveItem?.let { targetItem ->
@@ -1085,12 +1783,40 @@ fun WdLinksScreen(viewModel: MainViewModel) {
         )
     }
 
-    if (showAnalyticsDialog) {
-        AnalyticsDialog(
-            tree = tree,
-            allFoldersWithPath = allFoldersWithPath,
-            clicksData = clicksData,
-            onDismiss = { showAnalyticsDialog = false }
+    if (showReadLaterDialog) {
+        ReadLaterDialog(
+            items = readLaterItems,
+            onOpenReader = { entry ->
+                showReadLaterDialog = false
+                viewModel.openReaderModeForUrl(entry.url, entry.title)
+            },
+            onOpenExternal = { entry ->
+                viewModel.recordClick(entry.url)
+                openUrlSafely(context, entry.url, config.openWithNewPipe, config.openInPrivateMode)
+            },
+            onMarkDone = { entry ->
+                viewModel.markReadLaterDone(entry.url)
+            },
+            onDismiss = { showReadLaterDialog = false }
+        )
+    }
+
+    if (showBrokenLinksDialog) {
+        BrokenLinksDialog(
+            state = brokenLinksState,
+            onCancel = { viewModel.cancelBrokenLinksCheck() },
+            onOpenUrl = { item ->
+                viewModel.recordClick(item.url)
+                openUrlSafely(context, item.url, config.openWithNewPipe, config.openInPrivateMode)
+            },
+            onEditItem = { item ->
+                editingItem = item
+            },
+            onDeleteItem = { item ->
+                viewModel.deleteItem(item.id, false)
+            },
+            onRestart = { viewModel.startBrokenLinksCheck() },
+            onDismiss = { showBrokenLinksDialog = false }
         )
     }
 
@@ -1116,7 +1842,7 @@ fun WdLinksScreen(viewModel: MainViewModel) {
     if (showFolderExplorerDialog) {
         TreeFolderExplorerDialog(
             tree = tree,
-            countLinksInFolder = { viewModel.countLinksInFolder(it) },
+            countLinksInFolder = { treeIndex.getFolderLinksCount(it.id) },
             onDismiss = { showFolderExplorerDialog = false },
             onFolderSelect = { viewModel.enterFolder(it) },
             onNewFolderClick = { showNewFolderDialog = true },
@@ -1291,15 +2017,23 @@ private fun RenderDisplayItem(
     viewModel: MainViewModel,
     isSelectionMode: Boolean,
     selectedIds: Set<String>,
+    isKeyboardFocused: Boolean,
     clicksData: ClicksData,
+    favoriteUrls: Set<String>,
+    readLaterUrls: Set<String>,
     viewMode: String,
     openWithNewPipe: Boolean,
     openInPrivateMode: Boolean,
     context: Context,
     onEdit: (BookmarkItem) -> Unit,
     onQuickMove: (BookmarkItem) -> Unit,
+    onQuickGroup: (BookmarkItem) -> Unit,
+    onSuggestFolder: (BookmarkItem) -> Unit,
+    onSuggestGroup: (com.example.model.BookmarkGroup) -> Unit,
+    onManageGroup: (com.example.model.BookmarkGroup) -> Unit,
     onRequestDeleteFolder: (BookmarkItem) -> Unit,
-    onMovePosition: (String) -> Unit
+    onMovePosition: (String) -> Unit,
+    highlightTerms: List<HighlightTerm> = emptyList()
 ) {
     when (displayItem) {
         is DisplayItem.SectionHeader -> {
@@ -1310,10 +2044,15 @@ private fun RenderDisplayItem(
             BookmarkCard(
                 item = displayItem.item,
                 position = displayItem.position,
-                dateOverride = displayItem.dateOverride ?: clicksData.dates[displayItem.item.url],
+                dateOverride = displayItem.dateOverride,
+                decodedTitle = displayItem.decodedTitle,
+                precomputedDateFormatted = if (displayItem.dateOverride == null) displayItem.dateFormatted else null,
                 isSelectionMode = isSelectionMode,
                 isSelected = selectedIds.contains(displayItem.item.id),
+                isKeyboardFocused = isKeyboardFocused,
                 isPinned = clicksData.pinned.contains(displayItem.item.url),
+                isFavorite = favoriteUrls.contains(displayItem.item.url),
+                isReadLater = readLaterUrls.contains(displayItem.item.url),
                 clicks = clicksData.clicks[displayItem.item.url] ?: 0,
                 rating = clicksData.ratings[displayItem.item.url] ?: 0,
                 viewMode = viewMode,
@@ -1324,11 +2063,15 @@ private fun RenderDisplayItem(
                 onSelectToggle = { viewModel.toggleSelectItem(displayItem.item.id) },
                 onEditClick = { onEdit(displayItem.item) },
                 onQuickMoveClick = { onQuickMove(displayItem.item) },
+                onQuickGroupClick = { onQuickGroup(displayItem.item) },
                 onDeleteClick = { viewModel.deleteItem(displayItem.item.id, false) },
                 onPinToggle = { viewModel.togglePin(displayItem.item.url) },
+                onFavoriteToggle = { viewModel.toggleFavorite(displayItem.item.url) },
                 onRatingChange = { r -> viewModel.setRating(displayItem.item.url, r) },
                 onMovePositionClick = { onMovePosition(displayItem.item.id) },
-                onReaderClick = { viewModel.openReaderMode(displayItem.item) }
+                onReaderClick = { viewModel.openReaderMode(displayItem.item) },
+                onReadLaterToggle = { viewModel.toggleReadLater(displayItem.item.url, displayItem.item.title) },
+                highlightTerms = highlightTerms
             )
         }
 
@@ -1338,13 +2081,17 @@ private fun RenderDisplayItem(
                 position = displayItem.position,
                 childCount = displayItem.childCount,
                 parentPath = displayItem.parentPath,
+                decodedTitle = displayItem.decodedTitle,
                 isSelectionMode = isSelectionMode,
                 isSelected = selectedIds.contains(displayItem.item.id),
+                isKeyboardFocused = isKeyboardFocused,
                 onClick = { viewModel.enterFolder(displayItem.item.id) },
                 onSelectToggle = { viewModel.toggleSelectItem(displayItem.item.id) },
                 onEditClick = { onEdit(displayItem.item) },
                 onQuickMoveClick = { onQuickMove(displayItem.item) },
-                onDeleteClick = { onRequestDeleteFolder(displayItem.item) }
+                onSuggestClick = { onSuggestFolder(displayItem.item) },
+                onDeleteClick = { onRequestDeleteFolder(displayItem.item) },
+                highlightTerms = highlightTerms
             )
         }
 
@@ -1352,12 +2099,18 @@ private fun RenderDisplayItem(
             GroupCard(
                 group = displayItem.group,
                 position = displayItem.position,
+                decodedTitle = displayItem.decodedTitle,
                 isSelectionMode = isSelectionMode,
+                isKeyboardFocused = isKeyboardFocused,
                 selectedIds = selectedIds,
                 onGroupSelectToggle = { viewModel.toggleGroupSelection(displayItem.group) },
                 clicksMap = clicksData.clicks,
                 ratingsMap = clicksData.ratings,
                 pinnedSet = clicksData.pinned,
+                favoritesSet = favoriteUrls,
+                readLaterUrls = readLaterUrls,
+                onSuggestClick = { onSuggestGroup(displayItem.group) },
+                onManageClick = { onManageGroup(displayItem.group) },
                 onSubItemClick = { sub ->
                     viewModel.recordClick(sub.url)
                     openUrlSafely(context, sub.url, openWithNewPipe, openInPrivateMode)
@@ -1365,11 +2118,14 @@ private fun RenderDisplayItem(
                 onSubItemSelectToggle = { sub -> viewModel.toggleSelectItem(sub.id) },
                 onSubItemEdit = { sub -> onEdit(sub) },
                 onSubItemQuickMove = { sub -> onQuickMove(sub) },
+                onSubItemQuickGroup = { sub -> onQuickGroup(sub) },
                 onSubItemDelete = { sub -> viewModel.deleteItem(sub.id, false) },
                 onSubItemPinToggle = { url -> viewModel.togglePin(url) },
+                onSubItemFavoriteToggle = { url -> viewModel.toggleFavorite(url) },
                 onSubItemRatingChange = { url, r -> viewModel.setRating(url, r) },
                 onSubItemMovePosition = { sub -> onMovePosition(sub.id) },
-                onSubItemReaderClick = { sub -> viewModel.openReaderMode(sub) }
+                onSubItemReaderClick = { sub -> viewModel.openReaderMode(sub) },
+                onSubItemReadLaterToggle = { sub -> viewModel.toggleReadLater(sub.url, sub.title) }
             )
         }
     }
@@ -1430,6 +2186,20 @@ private fun exportHtmlBookmarks(context: Context, htmlContent: String, activeFil
             putExtra(Intent.EXTRA_TEXT, htmlContent)
         }
         context.startActivity(Intent.createChooser(fallbackIntent, "Exportar Bookmarks"))
+    }
+}
+
+private fun shareSqliteFile(context: Context, sqliteFile: File) {
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", sqliteFile)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/x-sqlite3"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Exportar base de datos SQLite"))
+    } catch (e: Exception) {
+        Toast.makeText(context, "No se pudo compartir SQLite: ${e.message}", Toast.LENGTH_SHORT).show()
     }
 }
 

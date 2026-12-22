@@ -11,14 +11,44 @@ object NetscapeBookmarkParser {
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 
+    fun computeSha256(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun computeItemSignature(item: BookmarkItem, folderPath: String, orderIndex: Int): String {
+        val payload = buildString {
+            append(item.id).append('|')
+            append(item.isFolder).append('|')
+            append(item.parentId ?: "").append('|')
+            append(folderPath).append('|')
+            append(orderIndex).append('|')
+            append(item.title).append('|')
+            append(item.url).append('|')
+            append(item.rawTags).append('|')
+            append(item.dateAdded).append('|')
+            append(item.lastModified).append('|')
+            append(item.icon).append('|')
+            append(item.iconUri).append('|')
+            append(item.articleImage).append('|')
+            append(item.description)
+        }
+        return computeSha256(payload)
+    }
+
+    private fun parseEpochTimestamp(raw: String?): Long {
+        if (raw.isNullOrBlank()) return 0L
+        val num = raw.trim().toDoubleOrNull()?.toLong() ?: return 0L
+        if (num <= 0L) return 0L
+        return if (num < 10000000000L) num * 1000L else num
+    }
+
     fun parse(htmlContent: String): List<BookmarkItem> {
         val rootItems = mutableListOf<BookmarkItem>()
         if (htmlContent.isBlank()) return rootItems
 
-        // Normalize newlines
         val content = htmlContent.replace("\r\n", "\n").replace("\r", "\n")
 
-        // Parse using stack of current folder lists
         val folderStack = mutableListOf<MutableList<BookmarkItem>>()
         val folderIdStack = mutableListOf<String?>()
         val folderTitleStack = mutableListOf<String>()
@@ -26,7 +56,6 @@ object NetscapeBookmarkParser {
         folderStack.add(rootItems)
         folderIdStack.add(null)
 
-        // Line by line / tag scanner
         val lines = content.lines()
         var i = 0
         while (i < lines.size) {
@@ -36,7 +65,6 @@ object NetscapeBookmarkParser {
                 continue
             }
 
-            // Check if end of DL: </DL>
             if (line.contains("</DL>", ignoreCase = true) || line.contains("</dl>", ignoreCase = true)) {
                 if (folderStack.size > 1 && folderIdStack.size > 1) {
                     folderStack.removeAt(folderStack.size - 1)
@@ -49,7 +77,6 @@ object NetscapeBookmarkParser {
                 continue
             }
 
-            // Check if folder: <H3 ...>...</H3>
             val h3Match = Pattern.compile("(?i)<H3([^>]*)>(.*?)</H3>").matcher(line)
             if (h3Match.find()) {
                 val attrs = h3Match.group(1) ?: ""
@@ -59,11 +86,15 @@ object NetscapeBookmarkParser {
                 seenKeys[pathKey] = occ
                 val id = extractAttr(attrs, "ID")?.takeIf { it.isNotBlank() }
                     ?: "f_${stableIdHash("$pathKey#$occ")}"
+                val dateAdded = parseEpochTimestamp(extractAttr(attrs, "ADD_DATE"))
+                val lastMod = parseEpochTimestamp(extractAttr(attrs, "LAST_MODIFIED"))
                 val currentParentId = folderIdStack.lastOrNull()
 
                 val newFolder = BookmarkItem(
                     id = id,
                     title = title,
+                    dateAdded = dateAdded,
+                    lastModified = lastMod,
                     isFolder = true,
                     parentId = currentParentId
                 )
@@ -77,7 +108,6 @@ object NetscapeBookmarkParser {
                 continue
             }
 
-            // Check if link: <A HREF="...">...</A>
             val aMatch = Pattern.compile("(?i)<A\\s+([^>]*?)>(.*?)</A>").matcher(line)
             if (aMatch.find()) {
                 val attrs = aMatch.group(1) ?: ""
@@ -89,11 +119,12 @@ object NetscapeBookmarkParser {
                 val id = extractAttr(attrs, "ID")?.takeIf { it.isNotBlank() }
                     ?: "b_${stableIdHash("$linkKey#$occ")}"
                 val rawTags = extractAttr(attrs, "TAGS") ?: ""
-                val rawDate = extractAttr(attrs, "ADD_DATE")
-                val dateAdded = rawDate?.toLongOrNull()?.let { if (it < 10000000000L) it * 1000L else it } ?: System.currentTimeMillis()
+                val dateAdded = parseEpochTimestamp(extractAttr(attrs, "ADD_DATE"))
+                val lastModified = parseEpochTimestamp(extractAttr(attrs, "LAST_MODIFIED"))
                 val icon = extractAttr(attrs, "ICON") ?: ""
                 val iconUri = extractAttr(attrs, "ICON_URI") ?: ""
                 val articleImage = extractAttr(attrs, "ARTICLE_IMAGE") ?: ""
+                val description = extractAttr(attrs, "DESCRIPTION") ?: ""
                 val currentParentId = folderIdStack.lastOrNull()
 
                 val bookmark = BookmarkItem(
@@ -102,9 +133,11 @@ object NetscapeBookmarkParser {
                     url = url,
                     rawTags = rawTags,
                     dateAdded = dateAdded,
+                    lastModified = lastModified,
                     icon = icon,
                     iconUri = iconUri,
                     articleImage = articleImage,
+                    description = description,
                     isFolder = false,
                     parentId = currentParentId
                 )
@@ -117,7 +150,6 @@ object NetscapeBookmarkParser {
             i++
         }
 
-        // If no items were parsed using DL structure, try fallback regex for any <A HREF="...">
         if (rootItems.isEmpty()) {
             val fallbackMatcher = Pattern.compile("(?i)<a\\s+([^>]*?)href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>").matcher(content)
             var count = 0
@@ -127,11 +159,15 @@ object NetscapeBookmarkParser {
                 val title = unescapeHtml(fallbackMatcher.group(3) ?: "").trim()
                 val id = extractAttr(attrs, "ID")?.takeIf { it.isNotBlank() }
                     ?: "b_${stableIdHash("FB:$url|$title#${count++}")}"
+                val dateAdded = parseEpochTimestamp(extractAttr(attrs, "ADD_DATE"))
+                val lastMod = parseEpochTimestamp(extractAttr(attrs, "LAST_MODIFIED"))
                 rootItems.add(
                     BookmarkItem(
                         id = id,
                         title = title.ifEmpty { url },
                         url = url,
+                        dateAdded = dateAdded,
+                        lastModified = lastMod,
                         isFolder = false
                     )
                 )
@@ -152,7 +188,11 @@ object NetscapeBookmarkParser {
         fun serializeList(list: List<BookmarkItem>, indent: String) {
             for (item in list) {
                 if (item.isFolder) {
-                    sb.append("${indent}<DT><H3 ID=\"${escapeHtml(item.id)}\">${escapeHtml(item.title)}</H3>\n")
+                    val addDateSec = if (item.dateAdded > 10000000000L) item.dateAdded / 1000L else item.dateAdded
+                    val addAttr = if (addDateSec > 0L) " ADD_DATE=\"$addDateSec\"" else ""
+                    val lastModSec = if (item.lastModified > 10000000000L) item.lastModified / 1000L else item.lastModified
+                    val lastModAttr = if (lastModSec > 0L) " LAST_MODIFIED=\"$lastModSec\"" else ""
+                    sb.append("${indent}<DT><H3 ID=\"${escapeHtml(item.id)}\"$addAttr$lastModAttr>${escapeHtml(item.title)}</H3>\n")
                     sb.append("${indent}<DL><p>\n")
                     if (item.children.isNotEmpty()) {
                         serializeList(item.children, "$indent  ")
@@ -161,13 +201,16 @@ object NetscapeBookmarkParser {
                 } else {
                     val rawTags = if (item.rawTags.isNotBlank()) " TAGS=\"${escapeHtml(item.rawTags)}\"" else ""
                     val addDateSec = if (item.dateAdded > 10000000000L) item.dateAdded / 1000L else item.dateAdded
-                    val addDateAttr = " ADD_DATE=\"$addDateSec\""
+                    val addDateAttr = if (addDateSec > 0L) " ADD_DATE=\"$addDateSec\"" else ""
+                    val lastModSec = if (item.lastModified > 10000000000L) item.lastModified / 1000L else item.lastModified
+                    val lastModAttr = if (lastModSec > 0L) " LAST_MODIFIED=\"$lastModSec\"" else ""
                     val idAttr = " ID=\"${escapeHtml(item.id)}\""
                     val iconAttr = if (item.icon.isNotBlank()) " ICON=\"${escapeHtml(item.icon)}\"" else ""
                     val iconUriAttr = if (item.iconUri.isNotBlank()) " ICON_URI=\"${escapeHtml(item.iconUri)}\"" else ""
                     val articleImgAttr = if (item.articleImage.isNotBlank()) " ARTICLE_IMAGE=\"${escapeHtml(item.articleImage)}\"" else ""
+                    val descAttr = if (item.description.isNotBlank()) " DESCRIPTION=\"${escapeHtml(item.description)}\"" else ""
 
-                    sb.append("${indent}<DT><A HREF=\"${escapeHtml(item.url)}\"$rawTags$addDateAttr$idAttr$iconAttr$iconUriAttr$articleImgAttr>${escapeHtml(item.title)}</A>\n")
+                    sb.append("${indent}<DT><A HREF=\"${escapeHtml(item.url)}\"$rawTags$addDateAttr$lastModAttr$idAttr$iconAttr$iconUriAttr$articleImgAttr$descAttr>${escapeHtml(item.title)}</A>\n")
                 }
             }
         }

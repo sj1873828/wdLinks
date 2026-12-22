@@ -192,4 +192,117 @@ class FolderFilteringTest {
         assertEquals(1, count)
         assertEquals(listOf("https://news.ycombinator.com"), filtered.filterIsInstance<DisplayItem.Bookmark>().map { it.item.url })
     }
+
+    @Test
+    fun `tree index resolves structural parent ids across nested folders`() {
+        val index = com.example.ui.BookmarkTreeIndex.build(sampleTree())
+        assertEquals("f_work", index.getParentId("f_sub"))
+        assertEquals(null, index.getParentId("f_work"))
+        assertEquals(null, index.getParentId("f_personal"))
+        assertEquals(2, index.getFolderLinksCount("f_work"))
+        assertEquals(1, index.getFolderLinksCount("f_sub"))
+        assertEquals(1, index.getFolderLinksCount("f_personal"))
+    }
+
+    @Test
+    fun `search inside folder is strictly scoped to active branch while root search is global`() {
+        val index = com.example.ui.BookmarkTreeIndex.build(sampleTree())
+
+        // Search "link" at root -> returns all 4 bookmarks
+        val (rootSearch, rootCount) = BookmarkDisplayFilter.buildDisplayItemsFromIndex(
+            index = index,
+            currentFolderId = null,
+            query = "link",
+            viewMode = FilterViewMode.NORMAL,
+            sortMode = "file"
+        )
+        assertEquals(4, rootCount)
+        assertEquals(
+            setOf("b_root", "b_work1", "b_sub1", "b_pers1"),
+            rootSearch.filterIsInstance<DisplayItem.Bookmark>().map { it.item.id }.toSet()
+        )
+
+        // Search "link" inside Trabajo ("f_work") -> only b_work1 + b_sub1 (excludes b_pers1 and b_root)
+        val (workSearch, workCount) = BookmarkDisplayFilter.buildDisplayItemsFromIndex(
+            index = index,
+            currentFolderId = "f_work",
+            query = "link",
+            viewMode = FilterViewMode.NORMAL,
+            sortMode = "file"
+        )
+        assertEquals(2, workCount)
+        assertEquals(
+            setOf("b_work1", "b_sub1"),
+            workSearch.filterIsInstance<DisplayItem.Bookmark>().map { it.item.id }.toSet()
+        )
+
+        // Search "personal" inside Trabajo ("f_work") -> 0 results
+        val (_, emptyWorkSearchCount) = BookmarkDisplayFilter.buildDisplayItemsFromIndex(
+            index = index,
+            currentFolderId = "f_work",
+            query = "personal",
+            viewMode = FilterViewMode.NORMAL,
+            sortMode = "file"
+        )
+        assertEquals(0, emptyWorkSearchCount)
+    }
+
+    @Test
+    fun `pinned search operator is scoped to active folder and multi-token search works`() {
+        val index = com.example.ui.BookmarkTreeIndex.build(sampleTree())
+        val pinned = setOf("https://work.example.com", "https://personal.example.com")
+
+        // Root is:pinned -> both work & personal
+        val (rootPinned, rootPinnedCount) = BookmarkDisplayFilter.buildDisplayItemsFromIndex(
+            index = index,
+            currentFolderId = null,
+            query = "is:pinned",
+            viewMode = FilterViewMode.NORMAL,
+            pinnedSet = pinned
+        )
+        assertEquals(2, rootPinnedCount)
+        assertEquals(
+            setOf("b_work1", "b_pers1"),
+            rootPinned.filterIsInstance<DisplayItem.Bookmark>().map { it.item.id }.toSet()
+        )
+
+        // Inside f_work is:pinned -> only b_work1
+        val (workPinned, workPinnedCount) = BookmarkDisplayFilter.buildDisplayItemsFromIndex(
+            index = index,
+            currentFolderId = "f_work",
+            query = "is:pinned",
+            viewMode = FilterViewMode.NORMAL,
+            pinnedSet = pinned
+        )
+        assertEquals(1, workPinnedCount)
+        assertEquals(
+            listOf("b_work1"),
+            workPinned.filterIsInstance<DisplayItem.Bookmark>().map { it.item.id }
+        )
+    }
+
+    @Test
+    fun `spanish collator sorts accented titles naturally and index extracts groups and tags`() {
+        val tree = listOf(
+            BookmarkItem(id = "1", title = "Series :: Élite #ocio", url = "https://a.com", isFolder = false),
+            BookmarkItem(id = "2", title = "Árbol Noticias #news", url = "https://b.com", isFolder = false),
+            BookmarkItem(id = "3", title = "Casa Design &amp; Art", url = "https://c.com", isFolder = false)
+        )
+        val index = com.example.ui.BookmarkTreeIndex.build(tree)
+        assertEquals(1, index.groupsCount)
+        assertTrue(index.allUniqueTags.containsAll(listOf("#ocio", "#news")))
+
+        val (sortedAz, _) = BookmarkDisplayFilter.buildDisplayItemsFromIndex(
+            index = index,
+            currentFolderId = null,
+            query = "",
+            viewMode = FilterViewMode.ALL_LINKS,
+            sortMode = "az"
+        )
+        val titlesAz = sortedAz.filterIsInstance<DisplayItem.Bookmark>().map { it.decodedTitle }
+        assertEquals(
+            listOf("Árbol Noticias #news", "Casa Design & Art", "Series :: Élite #ocio"),
+            titlesAz
+        )
+    }
 }

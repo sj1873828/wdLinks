@@ -37,19 +37,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.PushPin
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -58,6 +59,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -72,12 +74,16 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.delay
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -86,9 +92,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.BookmarkRepository
 import com.example.model.BookmarkItem
-import com.example.model.RecentFolder
-import com.example.model.SyncStateStatus
-import com.example.model.SyncStatus
+import com.example.model.SearchSuggestion
 import com.example.ui.FilterViewMode
 import com.example.ui.theme.GoldStar
 import com.example.ui.theme.GreenAccent
@@ -98,14 +102,15 @@ import kotlinx.coroutines.launch
 fun WdLinksTopBar(
     brandTitle: String = "Links",
     viewLinksCount: Int,
-    syncStatus: SyncStatus,
+    favoriteCount: Int = 0,
+    isFavoritesActive: Boolean = false,
+    readLaterCount: Int = 0,
     isSearchRowVisible: Boolean,
     onTitleClick: () -> Unit,
     onTotalLinksClick: () -> Unit,
     onToggleSearchClick: () -> Unit,
-    onAnalyticsClick: () -> Unit,
-    onCalendarClick: () -> Unit,
-    onSyncClick: () -> Unit,
+    onFavoritesClick: () -> Unit,
+    onReadLaterClick: () -> Unit,
     onMenuClick: () -> Unit,
     allFoldersWithPath: List<BookmarkRepository.FolderWithPath>,
     onFolderSelect: (String?) -> Unit
@@ -345,7 +350,7 @@ fun WdLinksTopBar(
             }
         }
 
-        // Right: SPA .ib buttons (Search, Analytics, Calendar, Sync, Menu)
+        // Right: SPA .ib buttons (Search, Favorites, ReadLater, Menu)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -357,63 +362,57 @@ fun WdLinksTopBar(
                 onClick = onToggleSearchClick,
                 modifier = Modifier.testTag("header_toggle_search_btn")
             )
-            HeaderIconButton(
-                icon = Icons.Default.BarChart,
-                contentDescription = "Estadísticas",
-                isActive = false,
-                onClick = onAnalyticsClick,
-                modifier = Modifier.testTag("header_analytics_btn")
-            )
-            HeaderIconButton(
-                icon = Icons.Default.CalendarMonth,
-                contentDescription = "Calendario",
-                isActive = false,
-                onClick = onCalendarClick,
-                modifier = Modifier.testTag("header_calendar_btn")
-            )
-
-            // Sincronizar (Android exclusive)
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 1.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable { onSyncClick() }
-                    .testTag("header_sync_btn")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (syncStatus.status == SyncStateStatus.SYNCING) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Sync,
-                            contentDescription = "Sincronizar",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-
-                    val dotColor = when (syncStatus.status) {
-                        SyncStateStatus.SUCCESS -> GreenAccent
-                        SyncStateStatus.SYNCING -> Color(0xFFFF9500)
-                        SyncStateStatus.ERROR -> MaterialTheme.colorScheme.error
-                        SyncStateStatus.OFFLINE -> Color.Gray
-                        SyncStateStatus.IDLE -> GreenAccent
-                    }
-                    Box(
+            Box {
+                HeaderIconButton(
+                    icon = if (isFavoritesActive || favoriteCount > 0) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
+                    contentDescription = "Favoritos",
+                    isActive = isFavoritesActive,
+                    onClick = onFavoritesClick,
+                    activeTint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.testTag("header_favorites_btn")
+                )
+                if (favoriteCount > 0) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.error,
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(4.dp)
-                            .size(7.dp)
-                            .background(dotColor, CircleShape)
-                    )
+                            .align(Alignment.TopEnd)
+                            .testTag("favorites_badge")
+                    ) {
+                        Text(
+                            text = if (favoriteCount > 99) "99+" else favoriteCount.toString(),
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+            Box {
+                HeaderIconButton(
+                    icon = Icons.Default.Schedule,
+                    contentDescription = "Leer después",
+                    isActive = readLaterCount > 0,
+                    onClick = onReadLaterClick,
+                    modifier = Modifier.testTag("header_read_later_btn")
+                )
+                if (readLaterCount > 0) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .testTag("read_later_badge")
+                    ) {
+                        Text(
+                            text = if (readLaterCount > 99) "99+" else readLaterCount.toString(),
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
                 }
             }
 
@@ -434,7 +433,8 @@ private fun HeaderIconButton(
     contentDescription: String,
     isActive: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeTint: Color? = null
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -453,7 +453,11 @@ private fun HeaderIconButton(
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                tint = when {
+                    activeTint != null && isActive -> activeTint
+                    isActive -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
                 modifier = Modifier.size(19.dp)
             )
         }
@@ -463,27 +467,49 @@ private fun HeaderIconButton(
 @Composable
 fun WdLinksSearchBar(
     visible: Boolean,
+    focusTrigger: Int = 0,
     query: String,
     placeholderModeText: String,
+    suggestions: List<SearchSuggestion> = emptyList(),
+    onSuggestionClick: (SearchSuggestion) -> Unit = {},
     onQueryChange: (String) -> Unit,
     sortMode: String,
+    sortDirection: Int = 1,
     onSortModeChange: (String) -> Unit,
+    onSortDirectionChange: (Int) -> Unit = {},
     onSearchSubmit: () -> Unit
 ) {
     var sortExpanded by remember { mutableStateOf(false) }
+    var searchFocused by remember { mutableStateOf(false) }
+    var hideSuggestionsForCurrent by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(query) {
+        hideSuggestionsForCurrent = false
+    }
+
+    LaunchedEffect(visible, focusTrigger) {
+        if (visible && focusTrigger > 0) {
+            delay(80)
+            try {
+                searchFocusRequester.requestFocus()
+            } catch (_: Throwable) {}
+        }
+    }
 
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn() + expandVertically(expandFrom = Alignment.Top),
         exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Top)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
             // Single search/URL input (.searchInput: 46dp height, 14dp radius)
             Surface(
                 modifier = Modifier
@@ -538,11 +564,14 @@ fun WdLinksSearchBar(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .focusRequester(searchFocusRequester)
+                                .onFocusChanged { fs -> searchFocused = fs.isFocused }
                                 .testTag("main_search_input")
                                 .onKeyEvent { keyEvent ->
                                     if (keyEvent.type == KeyEventType.KeyDown &&
                                         (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
                                     ) {
+                                        hideSuggestionsForCurrent = true
                                         onSearchSubmit()
                                         true
                                     } else false
@@ -584,6 +613,7 @@ fun WdLinksSearchBar(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         val sortLabel = when (sortMode) {
+                            "relevance" -> "🎯 Relevancia"
                             "stars" -> "⭐ Estrellas"
                             "clicks" -> "🔥 Usados"
                             "pinned_first" -> "📌 Fijados"
@@ -618,6 +648,7 @@ fun WdLinksSearchBar(
                 ) {
                     listOf(
                         "file" to "📄 Orden Archivo",
+                        "relevance" to "🎯 Relevancia",
                         "stars" to "⭐ Estrellas",
                         "clicks" to "🔥 Más usados",
                         "pinned_first" to "📌 Fijados primero",
@@ -645,6 +676,126 @@ fun WdLinksSearchBar(
                     }
                 }
             }
+
+            // Sort direction segmented toggle (↑ / ↓)
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 2.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.height(48.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                ) {
+                    val isAsc = sortDirection == 1
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isAsc) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable { onSortDirectionChange(1) }
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                            .testTag("sort_dir_asc_btn")
+                    ) {
+                        Text(
+                            text = "↑",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (isAsc) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (!isAsc) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable { onSortDirectionChange(-1) }
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                            .testTag("sort_dir_desc_btn")
+                    ) {
+                        Text(
+                            text = "↓",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (!isAsc) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+            // Autocomplete dropdown (Recientes, Etiquetas, Carpetas, Dominios)
+            AnimatedVisibility(visible = searchFocused && !hideSuggestionsForCurrent && suggestions.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 4.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 2.dp)
+                        .heightIn(max = 260.dp)
+                        .testTag("search_autocomplete_dropdown")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                    ) {
+                        var lastSection = ""
+                        suggestions.take(10).forEachIndexed { idx, s ->
+                            if (s.section != lastSection) {
+                                lastSection = s.section
+                                Text(
+                                    text = s.section,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.6.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        hideSuggestionsForCurrent = s.isRecent
+                                        onSuggestionClick(s)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("search_suggestion_$idx"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (s.isRecent) "🕘 ${s.label}" else s.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (s.detail.isNotBlank() && !s.isRecent) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = s.detail,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -652,99 +803,165 @@ fun WdLinksSearchBar(
 @Composable
 fun WdLinksBreadcrumbsBar(
     viewTitle: String,
+    showViewTitle: Boolean = true,
     canGoBack: Boolean,
     onBackClick: () -> Unit,
+    breadcrumbChain: List<Pair<String, String>> = emptyList(),
+    onBreadcrumbClick: (String?) -> Unit = {},
     subfolders: List<BookmarkItem>,
     onSubfolderClick: (String) -> Unit
 ) {
     val subScrollState = rememberScrollState()
+    val crumbScrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (canGoBack) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
+        if (breadcrumbChain.isNotEmpty()) {
+            Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onBackClick() }
-                    .testTag("breadcrumbs_back_btn")
+                    .fillMaxWidth()
+                    .horizontalScroll(crumbScrollState),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onBreadcrumbClick(null) }
+                        .testTag("breadcrumb_root_btn")
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Volver",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(14.dp)
-                    )
                     Text(
-                        text = "Volver",
+                        text = "🏠 Inicio",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.5.sp
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
+                }
+                breadcrumbChain.forEachIndexed { idx, (folderId, folderTitle) ->
+                    val isLast = idx == breadcrumbChain.lastIndex
+                    Text(
+                        text = "›",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isLast) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = !isLast) { onBreadcrumbClick(folderId) }
+                            .testTag("breadcrumb_item_$idx")
+                    ) {
+                        Text(
+                            text = "📁 $folderTitle",
+                            fontSize = 11.5.sp,
+                            fontWeight = if (isLast) FontWeight.Bold else FontWeight.SemiBold,
+                            color = if (isLast) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }
 
-        Text(
-            text = viewTitle,
-            fontWeight = FontWeight.Bold,
-            fontSize = 15.sp,
-            color = MaterialTheme.colorScheme.onBackground,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false)
-        )
-
-        if (subfolders.isNotEmpty()) {
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                SubfolderScrollArrow(isLeft = true) {
-                    scope.launch { subScrollState.animateScrollBy(-220f) }
-                }
-                Row(
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (canGoBack) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
                     modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(subScrollState),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onBackClick() }
+                        .testTag("breadcrumbs_back_btn")
                 ) {
-                    subfolders.forEach { sub ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onSubfolderClick(sub.id) }
-                        ) {
-                            Text(
-                                text = "📁 ${sub.title}",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Volver",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Volver",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp
+                        )
                     }
                 }
-                SubfolderScrollArrow(isLeft = false) {
-                    scope.launch { subScrollState.animateScrollBy(220f) }
+            }
+
+            if (showViewTitle && viewTitle.isNotBlank()) {
+                Text(
+                    text = viewTitle,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+            }
+
+            if (subfolders.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SubfolderScrollArrow(isLeft = true) {
+                        scope.launch { subScrollState.animateScrollBy(-220f) }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(subScrollState),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        subfolders.forEach { sub ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSubfolderClick(sub.id) }
+                            ) {
+                                Text(
+                                    text = "📁 ${sub.title}",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    SubfolderScrollArrow(isLeft = false) {
+                        scope.launch { subScrollState.animateScrollBy(220f) }
+                    }
                 }
             }
         }
@@ -769,66 +986,6 @@ private fun SubfolderScrollArrow(isLeft: Boolean, onClick: () -> Unit) {
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(16.dp)
             )
-        }
-    }
-}
-
-@Composable
-fun WdLinksRecentFoldersBar(
-    recentFolders: List<RecentFolder>,
-    onFolderClick: (String) -> Unit
-) {
-    if (recentFolders.isEmpty()) return
-
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 1.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 4.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "🕒 RECIENTES",
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(end = 8.dp)
-            )
-
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                recentFolders.forEach { rf ->
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onFolderClick(rf.id) }
-                    ) {
-                        Text(
-                            text = "📁 ${rf.title}",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -1020,6 +1177,7 @@ private fun BottomNavPillButton(
 @Composable
 fun WdLinksBulkBar(
     selectedCount: Int,
+    onSelectVisibleClick: () -> Unit = {},
     onPositionClick: () -> Unit,
     onGroupClick: () -> Unit,
     onMoveClick: () -> Unit,
@@ -1058,6 +1216,7 @@ fun WdLinksBulkBar(
                     .weight(1f)
                     .horizontalScroll(rememberScrollState())
             ) {
+                BulkActionChip("☑️ Visibles", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primaryContainer, onSelectVisibleClick)
                 BulkActionChip("🔢 Posición", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primaryContainer, onPositionClick)
                 BulkActionChip("🗂️ Agrupar", MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.secondaryContainer, onGroupClick)
                 BulkActionChip("📁 Mover", MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.surfaceVariant, onMoveClick)
@@ -1092,5 +1251,38 @@ private fun BulkActionChip(
             maxLines = 1,
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
         )
+    }
+}
+
+@Composable
+fun ScrollJumpButton(
+    isUp: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { onClick() }
+            .testTag(if (isUp) "scroll_jump_up_btn" else "scroll_jump_down_btn"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+            shadowElevation = 6.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.size(44.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (isUp) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = if (isUp) "Ir al primer enlace" else "Ir al último enlace",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
     }
 }

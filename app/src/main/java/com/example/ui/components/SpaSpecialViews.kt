@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
@@ -91,8 +93,16 @@ fun DomainsMainView(
     }
 
     val expandedMap = remember { mutableStateMapOf<String, Boolean>() }
+    val domainsListState = rememberLazyListState()
+
+    LaunchedEffect(q) {
+        try {
+            domainsListState.scrollToItem(0)
+        } catch (_: Throwable) {}
+    }
 
     LazyColumn(
+        state = domainsListState,
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = 14.dp),

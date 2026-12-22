@@ -14,10 +14,14 @@ import java.util.regex.Pattern
 data class UrlMetadata(
     val title: String,
     val favicon: String,
-    val articleImage: String
+    val articleImage: String,
+    val description: String = ""
 )
 
-class MetadataFetcher(private val configProvider: () -> WebDavConfig) {
+class MetadataFetcher(
+    private val configProvider: () -> WebDavConfig,
+    private val onMetadataFetched: (suspend (url: String, meta: UrlMetadata) -> Unit)? = null
+) {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
@@ -32,6 +36,12 @@ class MetadataFetcher(private val configProvider: () -> WebDavConfig) {
         .build()
 
     private val cache = ConcurrentHashMap<String, UrlMetadata>()
+
+    fun preloadCache(entries: Map<String, UrlMetadata>) {
+        if (entries.isNotEmpty()) {
+            cache.putAll(entries)
+        }
+    }
 
     suspend fun fetchRawHtml(targetUrl: String): Result<String> = withContext(Dispatchers.IO) {
         if (targetUrl.isBlank()) return@withContext Result.failure(IllegalArgumentException("URL vacía"))
@@ -88,12 +98,13 @@ class MetadataFetcher(private val configProvider: () -> WebDavConfig) {
     }
 
     suspend fun fetchMetadata(targetUrl: String): UrlMetadata = withContext(Dispatchers.IO) {
-        if (targetUrl.isBlank()) return@withContext UrlMetadata("", "", "")
+        if (targetUrl.isBlank()) return@withContext UrlMetadata("", "", "", "")
         cache[targetUrl]?.let { return@withContext it }
 
         var title = targetUrl
         var favicon = ""
         var articleImage = ""
+        var description = ""
 
         try {
             val uri = URI(targetUrl)
@@ -164,6 +175,14 @@ class MetadataFetcher(private val configProvider: () -> WebDavConfig) {
                             }
                         }
 
+                        // Extract og:description or description
+                        val ogDescPattern = Pattern.compile("(?i)<meta\\s+[^>]*(?:property|name)=[\"'](?:og:description|description)[\"'][^>]*content=[\"']([^\"']*)[\"']")
+                        val ogDescMatcher = ogDescPattern.matcher(html)
+                        if (ogDescMatcher.find()) {
+                            val d = com.example.parser.NetscapeBookmarkParser.unescapeHtml(ogDescMatcher.group(1)?.trim() ?: "").trim()
+                            if (d.isNotEmpty()) description = d.take(300)
+                        }
+
                         // Extract og:image
                         val ogImgPattern = Pattern.compile("(?i)<meta\\s+[^>]*(?:property|name)=[\"']og:image[\"'][^>]*content=[\"']([^\"']*)[\"']")
                         val ogImgMatcher = ogImgPattern.matcher(html)
@@ -190,8 +209,16 @@ class MetadataFetcher(private val configProvider: () -> WebDavConfig) {
             com.example.diagnostics.AppDiagnostics.logWarning("METADATA", "No se pudo obtener metadatos completos para $targetUrl (${e.message}). Se usará fallback.")
         }
 
-        val result = UrlMetadata(title = title, favicon = favicon, articleImage = articleImage)
+        val result = UrlMetadata(
+            title = title,
+            favicon = favicon,
+            articleImage = articleImage,
+            description = description
+        )
         cache[targetUrl] = result
+        try {
+            onMetadataFetched?.invoke(targetUrl, result)
+        } catch (_: Exception) {}
         com.example.diagnostics.AppDiagnostics.log("METADATA", "Metadatos listos: título='$title', favicon=${favicon.take(30)}..., imagen=${articleImage.take(30)}...")
         result
     }
