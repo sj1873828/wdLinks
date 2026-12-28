@@ -279,7 +279,6 @@ fun WdLinksScreen(viewModel: MainViewModel) {
     val allFoldersFlat = treeIndex.allFoldersFlat
     val allFoldersWithPath = treeIndex.allFoldersWithPath
     val allBookmarksFlat = remember(treeIndex) { treeIndex.allBookmarks.map { it.item } }
-    val allTagsList = treeIndex.allUniqueTags
     val pinnedCount = remember(treeIndex, clicksData) { treeIndex.countPinned(clicksData.pinned) }
     val favoritesCount = remember(treeIndex, favoriteUrls) {
         treeIndex.allBookmarks.count { favoriteUrls.contains(it.item.url) }
@@ -1546,16 +1545,15 @@ fun WdLinksScreen(viewModel: MainViewModel) {
             initialUrl = addInitialUrl,
             initialTitle = addInitialTitle,
             allFolders = allFoldersFlat,
-            allTags = allTagsList,
             currentFolderId = currentFolderId,
             metadataFetcher = viewModel.metadataFetcher,
             onDismiss = { showAddDialog = false },
-            onConfirm = { title, url, folderId, newFolderName, group, tag, rating, isFavorite, isReadLater ->
+            onConfirm = { title, url, folderId, newFolderName, group, rating, isFavorite, isReadLater ->
                 val doSave = {
                     addInitialUrl = ""
                     addInitialTitle = ""
                     viewModel.setSearchQuery("")
-                    viewModel.addBookmark(title, url, folderId, group, tag, newFolderName, rating, isFavorite, isReadLater)
+                    viewModel.addBookmark(title, url, folderId, group, null, newFolderName, rating, isFavorite, isReadLater)
                 }
                 showAddDialog = false
                 val dup = viewModel.findDuplicateBookmark(url, excludeId = null)
@@ -1584,12 +1582,11 @@ fun WdLinksScreen(viewModel: MainViewModel) {
         EditItemDialog(
             item = item,
             allFolders = allFoldersFlat,
-            allTags = allTagsList,
             initialRating = clicksData.ratings[item.url] ?: 0,
             onDismiss = { editingItem = null },
-            onConfirm = { t, u, r, pId, rawTags ->
+            onConfirm = { t, u, r, pId ->
                 val doUpdate = {
-                    viewModel.updateItem(item.id, item.isFolder, t, u, r, pId, rawTags)
+                    viewModel.updateItem(item.id, item.isFolder, t, u, r, pId, null)
                 }
                 editingItem = null
                 val dup = if (!item.isFolder) viewModel.findDuplicateBookmark(u, excludeId = item.id) else null

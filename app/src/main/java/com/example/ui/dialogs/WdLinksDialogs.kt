@@ -124,11 +124,10 @@ fun AddBookmarkDialog(
     initialUrl: String,
     initialTitle: String,
     allFolders: List<Pair<BookmarkItem, Int>>,
-    allTags: List<String> = emptyList(),
     currentFolderId: String?,
     metadataFetcher: com.example.network.MetadataFetcher? = null,
     onDismiss: () -> Unit,
-    onConfirm: (title: String, url: String, folderId: String?, newFolderName: String?, groupName: String?, tag: String?, rating: Int, isFavorite: Boolean, isReadLater: Boolean) -> Unit
+    onConfirm: (title: String, url: String, folderId: String?, newFolderName: String?, groupName: String?, rating: Int, isFavorite: Boolean, isReadLater: Boolean) -> Unit
 ) {
     val context = LocalContext.current
     var urlValue by remember {
@@ -144,7 +143,6 @@ fun AddBookmarkDialog(
     var urlError by remember { mutableStateOf<String?>(null) }
 
     var groupName by remember { mutableStateOf("") }
-    var tag by remember { mutableStateOf("") }
     var rating by remember { mutableIntStateOf(0) }
     var isFavorite by remember { mutableStateOf(false) }
     var isReadLater by remember { mutableStateOf(false) }
@@ -152,7 +150,6 @@ fun AddBookmarkDialog(
     var newFolderName by remember { mutableStateOf("") }
     var isCreatingFolder by remember { mutableStateOf(false) }
     var showFolderPickerDialog by remember { mutableStateOf(false) }
-    var tagDropdownExpanded by remember { mutableStateOf(false) }
 
     var faviconUrl by remember { mutableStateOf("") }
     var articleImageUrl by remember { mutableStateOf("") }
@@ -221,7 +218,7 @@ fun AddBookmarkDialog(
                 submitted = true
                 stopCountdown()
                 val finalNewFolder = if (isCreatingFolder && newFolderName.isNotBlank()) newFolderName.trim() else null
-                onConfirm(title.trim(), normalizedUrl, selectedFolderId, finalNewFolder, groupName.trim(), tag.trim(), rating, isFavorite, isReadLater)
+                onConfirm(title.trim(), normalizedUrl, selectedFolderId, finalNewFolder, groupName.trim(), rating, isFavorite, isReadLater)
             }
         }
     }
@@ -259,11 +256,6 @@ fun AddBookmarkDialog(
             }
         }
 
-    val filteredTagOptions = remember(tag, allTags) {
-        val q = tag.trim().removePrefix("#").lowercase()
-        if (q.isBlank()) allTags.take(20)
-        else allTags.filter { it.lowercase().contains(q) }.take(20)
-    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -427,67 +419,7 @@ fun AddBookmarkDialog(
                         .then(fieldKeyModifier)
                 )
 
-                // 3. Tag THIRD (filter or select/create)
-                Box {
-                    OutlinedTextField(
-                        value = tag,
-                        onValueChange = {
-                            tag = it
-                            stopCountdown()
-                            if (allTags.isNotEmpty() || it.isNotBlank()) tagDropdownExpanded = true
-                        },
-                        label = { Text("Etiqueta (ej. #noticias)") },
-                        placeholder = { Text("Filtrar o crear etiqueta (#tag)...") },
-                        singleLine = true,
-                        trailingIcon = {
-                            if (allTags.isNotEmpty()) {
-                                IconButton(onClick = { tagDropdownExpanded = !tagDropdownExpanded; stopCountdown() }) {
-                                    Icon(Icons.Default.Add, contentDescription = "Elegir etiqueta")
-                                }
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { submitSave() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("add_bookmark_tag_input")
-                            .then(fieldKeyModifier)
-                    )
-
-                    DropdownMenu(
-                        expanded = tagDropdownExpanded && (filteredTagOptions.isNotEmpty() || tag.trim().removePrefix("#").isNotBlank()),
-                        onDismissRequest = { tagDropdownExpanded = false },
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ) {
-                        val cleanTag = tag.trim().removePrefix("#")
-                        if (cleanTag.isNotBlank() && allTags.none { it.equals(cleanTag, ignoreCase = true) }) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        "➕ Añadir etiqueta \"#$cleanTag\"",
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                },
-                                onClick = {
-                                    tag = "#$cleanTag"
-                                    tagDropdownExpanded = false
-                                }
-                            )
-                        }
-                        filteredTagOptions.forEach { t ->
-                            DropdownMenuItem(
-                                text = { Text("#$t") },
-                                onClick = {
-                                    tag = "#$t"
-                                    tagDropdownExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-
-                // 4. Star rating FOURTH
+                // 3. Star rating THIRD
                 Column {
                     Text("Puntuación:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1080,10 +1012,9 @@ fun NewFolderDialog(
 fun EditItemDialog(
     item: BookmarkItem,
     allFolders: List<Pair<BookmarkItem, Int>>,
-    allTags: List<String> = emptyList(),
     initialRating: Int,
     onDismiss: () -> Unit,
-    onConfirm: (title: String, url: String, rating: Int, parentId: String?, rawTags: String?) -> Unit
+    onConfirm: (title: String, url: String, rating: Int, parentId: String?) -> Unit
 ) {
     val parsedParts = remember(item.id, item.title, item.isFolder) {
         if (!item.isFolder && item.title.contains("::")) {
@@ -1096,9 +1027,6 @@ fun EditItemDialog(
 
     var groupName by remember { mutableStateOf(parsedParts.first) }
     var title by remember { mutableStateOf(parsedParts.second) }
-    var tagFilter by remember { mutableStateOf("") }
-    var tagDropdownExpanded by remember { mutableStateOf(false) }
-    var rawTags by remember { mutableStateOf(item.rawTags) }
     var url by remember { mutableStateOf(item.url) }
     var rating by remember { mutableIntStateOf(initialRating) }
     var selectedParentId by remember { mutableStateOf(item.parentId) }
@@ -1121,10 +1049,6 @@ fun EditItemDialog(
         allFolders.find { it.first.id == selectedParentId }?.first?.title ?: "[Inicio / Raíz]"
     }
 
-    val filteredTags = remember(tagFilter, allTags) {
-        val q = tagFilter.trim().removePrefix("#").lowercase()
-        if (q.isBlank()) allTags.take(20) else allTags.filter { it.lowercase().contains(q) }.take(20)
-    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1157,65 +1081,6 @@ fun EditItemDialog(
                         value = url,
                         onValueChange = { url = it },
                         label = { Text("URL") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    // Tag picker appending #tag to title
-                    Box {
-                        OutlinedTextField(
-                            value = tagFilter,
-                            onValueChange = {
-                                tagFilter = it
-                                tagDropdownExpanded = true
-                            },
-                            label = { Text("Añadir etiqueta (#tag)") },
-                            singleLine = true,
-                            trailingIcon = {
-                                IconButton(onClick = { tagDropdownExpanded = !tagDropdownExpanded }) {
-                                    Icon(Icons.Default.Add, contentDescription = "Añadir etiqueta")
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        DropdownMenu(
-                            expanded = tagDropdownExpanded && (filteredTags.isNotEmpty() || tagFilter.trim().removePrefix("#").isNotBlank()),
-                            onDismissRequest = { tagDropdownExpanded = false },
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ) {
-                            val cleanTag = tagFilter.trim().removePrefix("#")
-                            if (cleanTag.isNotBlank() && allTags.none { it.equals(cleanTag, ignoreCase = true) }) {
-                                DropdownMenuItem(
-                                    text = { Text("➕ Añadir \"#$cleanTag\"", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary) },
-                                    onClick = {
-                                        if (!title.contains("#$cleanTag", ignoreCase = true)) {
-                                            title = "$title #$cleanTag".trim()
-                                        }
-                                        tagFilter = ""
-                                        tagDropdownExpanded = false
-                                    }
-                                )
-                            }
-                            filteredTags.forEach { t ->
-                                DropdownMenuItem(
-                                    text = { Text("#$t") },
-                                    onClick = {
-                                        if (!title.contains("#$t", ignoreCase = true)) {
-                                            title = "$title #$t".trim()
-                                        }
-                                        tagFilter = ""
-                                        tagDropdownExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = rawTags,
-                        onValueChange = { rawTags = it },
-                        label = { Text("Etiquetas Netscape (TAGS)") },
-                        placeholder = { Text("tag1,tag2") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1278,19 +1143,12 @@ fun EditItemDialog(
                 onClick = {
                     if (title.isNotBlank()) {
                         if (item.isFolder) {
-                            onConfirm(title.trim(), "", 0, selectedParentId, null)
+                            onConfirm(title.trim(), "", 0, selectedParentId)
                         } else {
-                            val cleanTagToken = tagFilter.trim().let {
-                                val bare = it.removePrefix("#").trim()
-                                if (bare.isNotBlank()) "#$bare" else ""
-                            }
-                            val titleWithPendingTag = if (cleanTagToken.isNotBlank() && !title.contains(cleanTagToken, ignoreCase = true)) {
-                                "${title.trim()} $cleanTagToken"
-                            } else title.trim()
                             val finalTitle = if (groupName.isNotBlank()) {
-                                "${groupName.trim()} :: $titleWithPendingTag"
-                            } else titleWithPendingTag
-                            onConfirm(finalTitle, url.trim(), rating, selectedParentId, rawTags.trim())
+                                "${groupName.trim()} :: ${title.trim()}"
+                            } else title.trim()
+                            onConfirm(finalTitle, url.trim(), rating, selectedParentId)
                         }
                     }
                 }

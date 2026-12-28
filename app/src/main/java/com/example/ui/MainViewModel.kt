@@ -1652,15 +1652,6 @@ internal object BookmarkDisplayFilter {
                 out.add(SearchSuggestion("RECIENTES", r, "Búsqueda reciente", r, isRecent = true))
             }
 
-        // Matching tags (plain text without tag: operator prefix)
-        index.allUniqueTags
-            .filter { TextNormalizer.fold(it).contains(tokenFold) }
-            .take(4)
-            .forEach { t ->
-                val clean = t.removePrefix("#")
-                out.add(SearchSuggestion("ETIQUETAS", t, "Etiqueta", "$prefix$clean "))
-            }
-
         // Matching folders (plain text without folder: operator prefix)
         index.allFoldersWithPath
             .filter { TextNormalizer.fold(it.fullPath).contains(tokenFold) }

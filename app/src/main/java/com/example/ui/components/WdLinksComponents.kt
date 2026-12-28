@@ -728,7 +728,7 @@ fun WdLinksSearchBar(
             }
         }
 
-            // Autocomplete dropdown (Recientes, Etiquetas, Carpetas, Dominios)
+            // Autocomplete dropdown (Recientes, Carpetas, Dominios)
             AnimatedVisibility(visible = searchFocused && !hideSuggestionsForCurrent && suggestions.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
